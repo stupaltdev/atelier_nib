@@ -2,7 +2,7 @@
 
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
-[punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
+[punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking` defaults to `minimal`; models that don't support minimal clamp to `low`). The model only has
 `web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `codemode` (sandboxed QuickJS tool batching), `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
@@ -33,8 +33,9 @@ No general filesystem or code execution access. It can read images, sees reactio
 
 `/agentadmin` (ephemeral, owner + delegated Nib admins):
 
-- `provider name:...` / `model name:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
-- `status` (provider, model, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
+- `provider name:...` / `model name:...` / `thinking level:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
+- `workermodel name:...` / `workerthinking level:...` (background coding/website workers; worker model defaults to the main model and uses the same provider/key)
+- `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
 - `jev` (configure TypeSafe's Jev System One reaction spotter: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)

@@ -42,6 +42,11 @@ WORKER_RETRY_NOTE = (
     "for one file at a time and edit it afterward. Files already in the workspace from the previous "
     "attempt are still there; list and read them before overwriting.]"
 )
+def normalize_thinking_level(value: str | None, default: str = "minimal") -> str:
+    cleaned = (value or "").strip().lower()
+    return cleaned if cleaned in THINKING_LEVELS else default
+
+
 _REPETITION_MIN_UNIT = 12
 _REPETITION_MAX_UNIT = 400
 _REPETITION_REPEATS = 4
@@ -53,11 +58,10 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
 # Coding workers write files in their own job workspace, can research/load skills, render static HTML/CSS screenshots, and batch those tools via codemode; they cannot run or install project code.
 WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,codemode"
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 BASE_FLAGS = [
     "--mode",
     "rpc",
-    "--thinking",
-    "low",
     "-nbt",
     "-ne",
     "-e",
@@ -92,6 +96,9 @@ class RuntimeConfig:
     cloudflare_api_token: str = ""
     pages_project: str = ""
     pages_domain: str = ""
+    thinking: str = "minimal"
+    worker_model: str = ""
+    worker_thinking: str = "minimal"
 
 
 @dataclass(frozen=True)
@@ -341,10 +348,12 @@ class AgentRuntime:
         args = [
             self.pi_bin,
             *WORKER_FLAGS,
+            "--thinking",
+            normalize_thinking_level(config.worker_thinking),
             "--provider",
             config.provider,
             "--model",
-            config.model,
+            config.worker_model or config.model,
             "--system-prompt",
             worker_system,
             "--session-dir",
@@ -780,6 +789,8 @@ class AgentRuntime:
         args = [
             self.pi_bin,
             *PI_FLAGS,
+            "--thinking",
+            normalize_thinking_level(config.thinking),
             "--provider",
             config.provider,
             "--model",
@@ -802,6 +813,8 @@ class AgentRuntime:
         args = [
             self.pi_bin,
             *PI_FLAGS,
+            "--thinking",
+            normalize_thinking_level(config.thinking),
             "--provider",
             config.provider,
             "--model",

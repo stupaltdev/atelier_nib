@@ -17,6 +17,7 @@ from atelier_agent.runtime import (
     AgentRuntime,
     RuntimeConfig,
     _has_repetition_loop,
+    normalize_thinking_level,
 )
 from atelier_agent.store import MAX_ACTIVE_JOBS, CodingJob, Store, StoredMessage
 
@@ -198,6 +199,31 @@ class StoreAndSkillsTests(unittest.TestCase):
         self.assertFalse(_has_repetition_loop("normal message without any repeated loops"))
         self.assertTrue(_has_repetition_loop("intro " + "repeated phrase block! " * 4))
         self.assertLessEqual(HARD_COMPACT_AT_TOKENS, 120_000)
+
+    def test_thinking_levels_validate_and_worker_model_defaults_to_main(self):
+        self.assertEqual(normalize_thinking_level(" High "), "high")
+        self.assertEqual(normalize_thinking_level("bogus"), "minimal")
+        self.assertEqual(normalize_thinking_level(""), "minimal")
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Store(Path(tmp) / "atelier.sqlite")
+            old_store, old_guild = cog.store, cog._guild_id
+            cog.store, cog._guild_id = st, 1
+            try:
+                st.set_setting("model", "main-model")
+                cfg = cog._config()
+                self.assertEqual(cfg.worker_model, "main-model")
+                self.assertEqual(cfg.thinking, "minimal")
+                self.assertEqual(cfg.worker_thinking, "minimal")
+                st.set_setting("worker_model", "worker-model")
+                st.set_setting("worker_thinking", "high")
+                st.set_setting("thinking", "low")
+                cfg = cog._config()
+                self.assertEqual(cfg.worker_model, "worker-model")
+                self.assertEqual(cfg.worker_thinking, "high")
+                self.assertEqual(cfg.thinking, "low")
+            finally:
+                cog.store, cog._guild_id = old_store, old_guild
+                st._db.close()
 
 
 class ConcurrencyAndAutoPublishTests(unittest.IsolatedAsyncioTestCase):

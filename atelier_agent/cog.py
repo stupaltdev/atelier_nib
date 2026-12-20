@@ -39,7 +39,16 @@ from .prompt import (
     format_reply,
     speaker_label,
 )
-from .runtime import JOB_CANCELLED, REACTION_TIMEOUT, AgentError, AgentRuntime, RuntimeConfig, scrub_secrets
+from .runtime import (
+    JOB_CANCELLED,
+    REACTION_TIMEOUT,
+    THINKING_LEVELS,
+    AgentError,
+    AgentRuntime,
+    RuntimeConfig,
+    normalize_thinking_level,
+    scrub_secrets,
+)
 from .store import MAX_ACTIVE_JOBS, CodingJob, PendingFile, PendingReaction, Store, StoredMessage
 from .tz import format_local_now, parse_timezone, resolve_tzinfo, suggest_timezones
 
@@ -307,9 +316,10 @@ def _config() -> RuntimeConfig:
     # the channel's child. Edits to skill bodies need nothing, load_skill reads them fresh.
     dirs = skill_dirs(data_dir)
     index = skills_prompt(load_skills(dirs))
+    model = _setting("model", "ATELIER_MODEL")
     return RuntimeConfig(
         provider=_setting("provider", "ATELIER_PROVIDER"),
-        model=_setting("model", "ATELIER_MODEL"),
+        model=model,
         api_key=_setting("api_key", "ATELIER_API_KEY"),
         exa_api_key=_setting("exa_api_key", "EXA_API_KEY") or None,
         db_path=store.path,
@@ -321,6 +331,9 @@ def _config() -> RuntimeConfig:
         cloudflare_api_token=_setting("cloudflare_api_token", "CLOUDFLARE_API_TOKEN"),
         pages_project=_setting("pages_project", "ATELIER_PAGES_PROJECT") or "atelier-nib-sites",
         pages_domain=_setting("pages_domain", "ATELIER_PAGES_DOMAIN"),
+        thinking=normalize_thinking_level(_setting("thinking", "ATELIER_THINKING")),
+        worker_model=_setting("worker_model", "ATELIER_WORKER_MODEL") or model,
+        worker_thinking=normalize_thinking_level(_setting("worker_thinking", "ATELIER_WORKER_THINKING")),
     )
 
 
@@ -1913,6 +1926,41 @@ def setup(bot: discord.Bot) -> None:
         await runtime.shutdown_all()
         _prewarm_runtime()
 
+    @admin_group.command(name="thinking", description="Set Nib's reasoning level")
+    async def admin_thinking(
+        ctx: discord.ApplicationContext,
+        level: discord.Option(str, "reasoning level", choices=list(THINKING_LEVELS)),
+    ):
+        if not await admin_only(ctx):
+            return
+        store.set_setting("thinking", level)
+        await ctx.respond(f"reasoning set to {level}", ephemeral=True)
+        await runtime.shutdown_all()
+        _prewarm_runtime()
+
+    @admin_group.command(name="workermodel", description="Set the model for background coding workers")
+    async def admin_workermodel(
+        ctx: discord.ApplicationContext,
+        name: discord.Option(
+            str, "model name (empty to use the main model)", required=False, default=""
+        ),
+    ):
+        if not await admin_only(ctx):
+            return
+        value = (name or "").strip()
+        store.set_setting("worker_model", value or None)
+        await ctx.respond(f"worker model set to {value or 'main model'}", ephemeral=True)
+
+    @admin_group.command(name="workerthinking", description="Set the reasoning level for background coding workers")
+    async def admin_workerthinking(
+        ctx: discord.ApplicationContext,
+        level: discord.Option(str, "reasoning level", choices=list(THINKING_LEVELS)),
+    ):
+        if not await admin_only(ctx):
+            return
+        store.set_setting("worker_thinking", level)
+        await ctx.respond(f"worker reasoning set to {level}", ephemeral=True)
+
     @admin_group.command(name="apikey", description="Set the LLM API key")
     async def admin_apikey(ctx: discord.ApplicationContext):
         if not await admin_only(ctx):
@@ -1972,6 +2020,9 @@ def setup(bot: discord.Bot) -> None:
                 [
                     f"provider: {config.provider or 'not set'}",
                     f"model: {config.model or 'not set'}",
+                    f"reasoning: {config.thinking}",
+                    f"worker model: {config.worker_model or config.model or 'not set'}",
+                    f"worker reasoning: {config.worker_thinking}",
                     f"api key: {'...' + api_key[-4:] if api_key else 'not set'}",
                     f"exa key: {'set' if config.exa_api_key else 'not set (keyless search, rate limited)'}",
                     f"pages: {config.pages_project} ({'cloudflare configured' if config.cloudflare_account_id and config.cloudflare_api_token else 'cloudflare not configured'})",
