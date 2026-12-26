@@ -670,7 +670,7 @@ export default function (pi: ExtensionAPI) {
       name: "render_screenshot",
       label: "Render screenshot",
       description:
-        "Render a saved website page or inline HTML/SVG snippet to a PNG screenshot using a lightweight offline HTML/CSS engine (no browser, no JS execution), returning both the image and layout measurements (content height, horizontal overflow, text collisions, landmark y-positions). Pages render as if served under /<site-name>/, so root-absolute links fail like they would live, and remote URLs never load. Optionally attach the PNG to your Discord reply with attach_filename.",
+        "Render a saved website page or inline HTML/SVG snippet to a PNG screenshot using a lightweight offline HTML/CSS engine (no browser, no JS execution), returning both the image and layout measurements (content height, horizontal overflow, text collisions, landmark y-positions). Pages render as if served under /<site-name>/, so root-absolute links fail like they would live and remote images never load. Google Fonts and Bunny Fonts linked with a <link rel=stylesheet> tag do load. Optionally attach the PNG to your Discord reply with attach_filename.",
       promptSnippet: "Render HTML/SVG or a saved website page to a PNG screenshot with layout checks",
       promptGuidelines: [
         "Use render_screenshot at width 1200 (height 900) and width 390 (height 844) to visually inspect websites or UI mockups.",
@@ -838,7 +838,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       name: Type.String({ description: "Lowercase hyphenated site name; an existing name reworks that site" }),
       task: Type.String({
-        description: "Complete, self-contained brief: purpose, pages, content, style, and relevant chat context",
+        description:
+          "The person's request quoted word for word, then any facts from the chat the worker needs (names, dates, links, earlier feedback). " +
+          "Don't add sections, slogans, jokes, copy, colours or layout they didn't ask for: the worker decides those",
       }),
     }),
     async execute(_toolCallId, params) {

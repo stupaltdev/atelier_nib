@@ -34,7 +34,7 @@ No general filesystem or code execution access. It can read images, sees reactio
 `/agentadmin` (ephemeral, owner + delegated Nib admins):
 
 - `provider name:...` / `model name:...` / `thinking level:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
-- `workermodel name:...` / `workerthinking level:...` (background coding/website workers; worker model defaults to the main model and uses the same provider/key)
+- `workermodel name:...` / `workerthinking level:...` (background coding/website workers; worker model defaults to the main model and uses the same provider/key; `high` writes much better websites, at 10 to 25 minutes and roughly 7 to 23 cents each)
 - `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
 - `jev` (configure TypeSafe's Jev System One reaction spotter: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
 - `skills` (installed skills)
@@ -78,16 +78,17 @@ Anything nested or bigger goes as one zip, within 8 MiB. Nib hears about the fin
 so a follow-up ("add X to that") can pass `continue_job` and start from the earlier job's files.
 
 - Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search`,
-  `web_fetch`, `load_skill`, `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`),
+  `web_fetch`, `load_skill`, `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`;
+  linked Google/Bunny fonts are fetched and cached), `check_copy` (flags advert-style and wink-at-the-reader lines, rules in `copycheck.py`),
   and `codemode` (sandboxed QuickJS tool batching).
   They cannot run, install, or execute project code, and every path stays inside the job's workspace,
   `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
-- At most 5 jobs run at once, one per turn, each up to 30 minutes.
+- At most 5 jobs run at once, one per turn, each up to 45 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
 - A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
 
 Website builds work the same way. For a new site or a full rework, Nib calls `start_website_task` with the site name
-and a brief. The worker starts from a copy of the saved site, if one exists. When the job succeeds, its workspace
+and the request in the person's own words. The worker follows the website guide in `WEBSITE_JOB_RULES` (`prompt.py`) and starts from a copy of the saved site, if one exists. When the job succeeds, its workspace
 replaces `<data_dir>/websites/<name>`, so a failed or cancelled job leaves the saved site unchanged, and if Cloudflare
 Pages is configured the bot publishes it automatically right away and includes the live link in the reply (no
 confirmation needed). The reply has no attachments. While a website job runs, `create_website` and

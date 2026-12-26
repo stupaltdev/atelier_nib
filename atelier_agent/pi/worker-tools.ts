@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@punch-bot/cli";
 import { Type } from "typebox";
 import {
@@ -13,6 +15,23 @@ import { buildScreenshotToolResult, renderScreenshot } from "./screenshot-render
 // Coding workers can only touch files inside their own job workspace. Nothing here runs code.
 const jobDir = process.env.ATELIER_JOB_DIR ?? "";
 if (!jobDir) throw new Error("ATELIER_JOB_DIR is not set");
+
+const COPYCHECK_SCRIPT = fileURLToPath(new URL("../copycheck.py", import.meta.url));
+
+function checkCopy(signal?: AbortSignal): Promise<string> {
+  const pythonBin = (process.env.ATELIER_PYTHON || "python3").trim() || "python3";
+  return new Promise((resolve, reject) => {
+    execFile(
+      pythonBin,
+      [COPYCHECK_SCRIPT, jobDir],
+      { timeout: 10_000, maxBuffer: 256 * 1024, signal },
+      (error, stdout, stderr) => {
+        if (error) reject(new Error(stderr.trim() || "the copy check failed"));
+        else resolve(stdout.trim());
+      },
+    );
+  });
+}
 
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: {} };
@@ -95,7 +114,7 @@ export default function (pi: ExtensionAPI) {
     name: "render_screenshot",
     label: "Render screenshot",
     description:
-      "Render an HTML/SVG file from your workspace (or inline HTML/SVG) to a PNG screenshot using a lightweight offline HTML/CSS engine (no browser, no JS execution), returning both the image and layout measurements (content height, horizontal overflow, text collisions, landmark y-positions). Pages render as if served under a subpath, so root-absolute links fail like they would on a published site, and remote URLs never load.",
+      "Render an HTML/SVG file from your workspace (or inline HTML/SVG) to a PNG screenshot using a lightweight offline HTML/CSS engine (no browser, no JS execution), returning both the image and layout measurements (content height, horizontal overflow, text collisions, landmark y-positions). Pages render as if served under a subpath, so root-absolute links fail like they would on a published site and remote images never load. Google Fonts and Bunny Fonts linked with a <link rel=stylesheet> tag do load.",
     promptSnippet: "Render a workspace HTML/SVG page to a PNG screenshot with layout checks",
     promptGuidelines: [
       "Use render_screenshot at width 1200 (height 900) and width 390 (height 844) after writing or editing UI files so you can inspect the rendered layout visually.",
@@ -125,6 +144,18 @@ export default function (pi: ExtensionAPI) {
       );
       const modelSupportsImages = !ctx?.model || ctx.model.input.includes("image");
       return buildScreenshotToolResult(result, { modelSupportsImages });
+    },
+  });
+
+  pi.registerTool({
+    name: "check_copy",
+    label: "Check copy",
+    description:
+      "Scan the visible text in your workspace (.html, .md, .txt, and strings in .js) for lines that sound like slogans, wink at the reader, or talk about the website itself. Returns the lines to delete or replace with plain facts.",
+    promptSnippet: "List website copy that sounds like advertising",
+    parameters: Type.Object({}),
+    async execute(_toolCallId, _params, signal) {
+      return text(await checkCopy(signal));
     },
   });
 }

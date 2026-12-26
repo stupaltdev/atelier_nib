@@ -195,7 +195,7 @@ class ScreenshotLimitsTests(unittest.TestCase):
 
 class RuntimeWorkerSkillsAndToolsTests(unittest.TestCase):
     def test_tool_lists_and_worker_system_prompt_include_skills_and_screenshot(self):
-        self.assertEqual(runtime_mod.JOB_TIMEOUT, 30 * 60)
+        self.assertEqual(runtime_mod.JOB_TIMEOUT, 45 * 60)
         self.assertIn("render_screenshot", ATELIER_TOOLS.split(","))
         self.assertIn("codemode", ATELIER_TOOLS.split(","))
         self.assertIn("load_skill", WORKER_TOOLS.split(","))

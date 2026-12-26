@@ -28,10 +28,12 @@ MAINTENANCE_URGENT_SECONDS = 2.0
 STATS_FALLBACK_TURNS = 8
 TURN_TIMEOUT = 120
 REACTION_TIMEOUT = 30
-JOB_TIMEOUT = 30 * 60
+# Good websites at high reasoning took up to 26 minutes in tests.
+JOB_TIMEOUT = 45 * 60
 MAX_JOB_SUMMARY_CHARS = 6000
 # Workers draft whole files while thinking, so a single message can think far longer than a chat turn.
-MAX_JOB_THINKING_CHARS = 60_000
+# At high reasoning DeepSeek V4.1 Flash thought for up to 172k characters in one go on finished, good websites.
+MAX_JOB_THINKING_CHARS = 240_000
 JOB_CANCELLED = "the job was cancelled"
 MAX_ASSISTANT_CHARS = 3500
 MAX_THINKING_CHARS = 12_000
@@ -57,7 +59,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 # explicitly so sandboxed QuickJS tool-batching scripts are available alongside our tools.
 ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
 # Coding workers write files in their own job workspace, can research/load skills, render static HTML/CSS screenshots, and batch those tools via codemode; they cannot run or install project code.
-WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,codemode"
+WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,check_copy,codemode"
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 BASE_FLAGS = [
     "--mode",

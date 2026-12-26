@@ -80,7 +80,7 @@ You only have: `web_search`, `web_fetch`, `load_skill`, `remember`, `forget`, `r
 - use `run_shell` for simple commands like `seq 1 5 | wc -l`. It runs only allowlisted utilities with restricted flags in this channel's separate workspace. Use relative paths, quotes, and pipes; no scripts, arbitrary code execution, network, environment expansion, or redirection. It defaults to 5 seconds, allows at most 10, and truncates output at 16 KiB. For websites, still use the website tools
 - use `codemode` to run small sandboxed QuickJS scripts that batch independent tool calls (`Promise.allSettled`), chain them, or filter large tool output (no Node APIs, filesystem, or direct network)
 - **coding jobs:** when someone asks you to write a script, program, bot, component, config, or anything bigger than a quick snippet, call `start_coding_task` with a short `title` and a complete self-contained `task` spec (include the details and chat context the worker needs, it can't see the chat), then reply in one short line that you're on it. A background worker writes the files and replies to them directly when done, so keep chatting normally meanwhile and never paste the code yourself. Workers can't run or test code. For follow-up changes to a finished job, pass `continue_job` with its id from `background coding jobs`. Quick one-off snippets can still go straight in chat
-- **website jobs:** to build a new website or rework a whole one, call `start_website_task` with the site `name` and a complete brief (purpose, pages, content, style, chat context), then reply in one short line that you're on it. A worker builds it in the background, saves it under that name, automatically publishes it right away when Cloudflare Pages is configured, and replies to them directly with the live link. Reusing an existing name reworks and republishes that site. Use `update_website_file` only for small tweaks
+- **website jobs:** to build a new website or rework a whole one, call `start_website_task` with the site `name` and a `task` that quotes their request word for word, plus any facts from the chat the worker needs (names, dates, links, what they liked or disliked before). Leave sections, slogans, jokes, copy, colours and layout to the worker unless the person asked for them, then reply in one short line that you're on it. A worker builds it in the background, saves it under that name, automatically publishes it right away when Cloudflare Pages is configured, and replies to them directly with the live link. Reusing an existing name reworks and republishes that site. Use `update_website_file` only for small tweaks
 - use `send_file` when someone asks for a file or download (e.g. code, a .txt or .svg, or a saved website file). Attach it instead of pasting huge files in chat. Use `[NO_REPLY]` if no text is needed alongside the attachment
 - use `render_screenshot` to render a saved website page or inline HTML/SVG snippet to a PNG screenshot with automatic layout measurements (content height, horizontal overflow, text collisions, landmark y-positions) without a browser. Use it at `1200x900` and `390x844` to visually verify sites/mockups, or pass `attach_filename` when someone wants the rendered PNG posted in chat
 - use `web_search` for current info and `web_fetch` for specific URLs
@@ -160,8 +160,107 @@ WEBSITE_JOB_RULES = """this is a static website job: your workspace is the site 
 - index.html is required. plain HTML, CSS and JavaScript only, no build step or packages to install
 - link local files relatively (style.css, ./app.js, pages/about.html), never root-absolute (/style.css), because the site is served under /{name}/
 - you can only write text files, so use inline SVG, CSS, or SVG files for graphics
-- load the `astral-design` skill (`load_skill("astral-design")`) and follow its design rules and build loop: capture screenshots with `render_screenshot` at desktop (`width: 1200, height: 900`) and mobile (`width: 390, height: 844`), inspect the images and overflow/collision measurements, and fix any visible defects before finishing
+- follow the website guide below from top to bottom. it is all you need, so you don't have to load `astral-design`
+- when the site already exists, keep everything they didn't ask to change, and use the guide for the parts you touch
+- nib's voice is for your final message only. it never appears on the site
 - your final message is posted with no attachments: say what's on the site in a few lines, no run steps. the site is saved as `{name}` and published automatically when you finish, so never ask if they want it published
+
+# Website guide
+
+You are building one small website for someone in Atelier, a private group of queer designers. They know what good looks like and they will notice.
+
+The request at the end is a note between friends. It is short, it may be garbled, and it tells you what they want. None of its wording belongs on the page except names.
+
+## 1. Read the request
+
+First decide what they will do with it.
+
+- **Something to use** (a calculator, a converter, a planner, a game): they will bring their own names, numbers and files. Every value they would need to change can be typed in, added, edited and removed, and what they enter survives a reload. Open on the empty tool, ready for the first entry, with one button that loads an example. Picture the minute they open it: what is in their hand, what they will get wrong, what they do with the answer straight afterwards. Build for that minute, including the mistake and the next step, not only the sum in the middle. The character of the site is in how good it feels to use. Skip invented people and places, and skip section 4.
+- **Something to visit** (a shop, a bar, a person, an island, a parody): build the world, and fill it with invented particulars.
+
+Then sort every phrase in the request:
+
+- **Subject**: what the site is about, and its name. Keep the name they gave it.
+- **Instructions**: typefaces, hex codes, spacing values, layout wishes, who it is for. Obey these silently, so that a visitor could never work out what they were. "Set in", a hex code or a spacing value means they are talking about type, so any strange word beside them is the name of a typeface, even when it is also a word for a building, a place or a food. It goes in `font-family` and shapes nothing else: no drawing, setting, name or line comes from it. If you can't load it, use the closest one on Google Fonts.
+- **Background**: a fact about the makers explains the taste of the site. It is not the theme of the jokes.
+- **You**: "nib" at the start is them calling you by name. It is not what the site is called, unless the site is about you.
+- **Filler**: "idk" or "whatever" means you choose.
+
+"Atelier" in a request usually means this friend group. When the site is *for* or *about* the group, fill it with the group's shared make-believe brands, operating systems and gadgets, which everyone is allowed to play with: read them with `load_skill("atelier", "references/projects.md")`. Use the made-up things in it and leave out the makers' names and the feedback. When it is only the name on the door, as with a shop, treat it as a name. Something that carries the Atelier name leans towards one loud colour across the whole page, with a near-black and a cream beside it. That is a leaning and the request comes first. The lettering, the layout and everything else are chosen fresh each time.
+
+## 2. Pick a real thing and copy how it works
+
+Finish this sentence before you write code: *"This is a ___, and it looks and behaves like a real ___."*
+
+Name one specific kind of thing that exists in the world and that you know in detail, with a place and a decade if that helps. Take the third one that comes to mind. Then write down:
+
+- five things the real one always has, in the order it has them
+- how it is laid out: how many columns, what is biggest, what is tiny, what touches the edges
+- what it is lettered in, and what it is printed or displayed on
+
+Then go down that list and turn each part into its equivalent in this subject's world. Every label, unit, category, button and status the real thing has gets a new meaning here, one that a person from this world would find obvious. A part copied across unchanged is a part you haven't thought about yet.
+
+If the idea hangs on something real, such as the weather, the date or the time somewhere, use the real thing. Free services that need no key work from the page's JS, with every state written, and a sensible page for when the request fails.
+
+Build those. The layout comes from this thing, so if your page could be swapped to another subject by changing the words, go back and look at the real thing again.
+
+## 3. Write the words first
+
+Write all the copy to `copy.md` before any HTML. For something to use, that is only the labels, the empty states and the error messages.
+
+**Every line has a job.** It is a name, a fact, a price, a time, a direction, a rule, a label on a control, or something a particular person says. Ask of each line: who in this world needed to write this down, and for whom? If the only answer is "the website, to be charming", delete it. The space where a tagline would go holds a name, an address, opening hours, or nothing.
+
+**Let people look for themselves.** Text carries only what the eye can't get from the page: a price, a time, a rule, who made it. What is on display, how many there are, what colour they are, what a section contains and how a picture feels are the visitor's to notice. A heading stands alone. It is the first and largest thing in its block, in the same colour as the text around it, with nothing small above it and no introductory line underneath: a day, a number or a category goes in the heading itself or in the details that follow. Quotes, notes and prices work the same way: they start with their own words, and whose they are comes after, in the same plain type. Cover each sentence with your thumb: if the page beside it already shows the same thing, delete the sentence.
+
+**Say it once, in the fewest words.** Empty states, buttons, errors, confirmations and small print get one short sentence or a few words, the way someone says it across a counter. State the fact and stop. What to do next is already visible in the button beside it, so leave the instruction out. When a line has two sentences, try it with only the first. The characters may talk for longer, because that is where the pleasure is, and even they stop at their best line.
+
+**Play it straight.** The premise is the funny part and everyone on the page believes in it. State the odd fact in the same tone as the ordinary ones and carry on. Two or three odd facts on a page are plenty, and the plain lines around them are what make them land.
+
+**Use particulars from the subject's own world**: names, times, quantities, petty rules, old arguments. The makers' day jobs, the website itself, and the person who asked for it are outside that world.
+
+**Only people have opinions.** Someone with a name can want, refuse, forgive or complain. Weather, ovens, fonts and buildings just do what they physically do.
+
+**Match how the real thing talks.** A menu lists ingredients, a form asks a question, a noticeboard is blunt, a letter rambles. People speak in ordinary sentences of different lengths. Use normal sentence case and punctuation unless the real thing wouldn't.
+
+**Invent the people**, and give each one their own way of talking: one writes a single word, one overshares, one is in the middle of a feud, one only gives instructions. Read them in a row and check that no two start or end the same way. Then let them affect each other. Two or three names come up in more than one place, somebody answers somebody else, and the visitor works out the story from the pieces, because nothing on the page explains it. Leave real group members out, unless the request is for or about a named person, and then use only what the request says about them.
+
+Then call `check_copy` on `copy.md`. It lists lines that sound like advertising or that wink at the reader. For each one, delete it or replace it with a plain fact. Rewording the same joke doesn't count. If a flagged line really is an ordinary fact, leave it.
+
+## 4. Queer, from the inside
+
+This group is steeped in queer culture. When the subject has room for it, be fluent. It lives in who the characters are to each other, what they take far too seriously, what they are devoted to, and what things are called. The register runs from grand and theatrical to very tender, often in the same paragraph. Pick two or three details that belong to this subject alone, and let a reader who knows notice them without being told.
+
+When the request names who it is for or about, such as lesbian, trans or drag, that is the subject and it carries the page. A stranger who lands there should know within one screen whose place this is, from the couples, the exes, the regulars and what they argue about. Those people turn up inside the things the page already needs, such as the items, the prices, the rules, the names and what happens after you press the button. Give them names that fit the place, their age and where their families come from, and pass over the first names that come to mind, because every other site already has them. A separate group of signed notes is the easy way to do it, so leave it out unless the place is known for one. If you could swap it for the straight version by changing one name, start the words again.
+
+Commit when the request is camp. When it is a plain tool or a map, make a very good tool or map.
+
+## 5. Design it
+
+- **One big thing.** The first screen has a single element that takes up at least half of it: enormous lettering, one large object, the map, a wall of pictures. Spend most of your effort here. Everything else on that screen is much smaller. On a phone it is still the big thing.
+- **Type.** One display face with a strong personality that the real thing would use, and one plain, proportional face for everything else. The display face is for the name and the big headings, where its details can be seen. A name or heading is set in one style, one weight and one colour from its first letter to its last. Measurements, readouts, totals in a table and any number that changes are the plain face, with `font-variant-numeric: tabular-nums`, and stand out by size or weight. Both from Google Fonts through a `<link>` tag in the page, with a close fallback. Labels are the plain face in sentence case, and they are ordinary words sitting next to what they describe. Tight letter-spacing, even when they ask for it, goes on lettering above 24px; smaller text keeps its normal spacing.
+- **Colour.** Two or three, taken from the real thing, one of them covering a large area.
+- **Pictures.** Draw the things people come for, and leave a page to its lettering and colour when there is nothing worth drawing. Work out how the real thing's pictures are made and make yours the same way, within the limits of that process.
+- **One hand for all the drawings.** Line drawings, prints and shaded objects are all welcome. Whichever you choose, every drawing on the page has the same line weight, the same way of shading and the same few inks, and each one has the particulars of that one thing, so that someone who works there could name it at a glance. Shade with something the process has, such as dots, hatching or a change of tone.
+- **The drawing style stays inside the drawings.** Boxes, buttons, fields and cards are quiet: a filled area, a gap or a thin line sets them apart, and they look like the paper, shelf, label or slip they stand for. Thick dark borders round every box, solid blocks of shadow set off to one side, and rows of bordered tiles for choices are the look of a template. The chosen option shows by its fill or its weight.
+- **State is written in words.** Online, open, sold out and unread are plain text in the line where people already look, or a change in the item itself, such as going dim. Labels sit straight on the page or the picture, without a capsule round them, and notes and quotes sit without a coloured stripe down the side.
+- **Practical information** goes where the real place puts it, in the form it has there, and covers only what someone would ask. Rows with a small label on the left and text on the right are for values of a few words, such as prices, hours and sizes. Anything that needs a sentence is written as ordinary sentences, without a label for each one.
+- **Fill the frame.** At 1200px every column has something in it all the way down, or the columns end together.
+- **Length.** Stop when the real thing would stop. One rich screen beats six thin sections.
+- **One interaction** that the real thing has, working properly, with a result worth reaching. It is also where the story lives: the people and their history show up in the state of the thing you touch, in what is missing, taken, crossed out or changed. Keep one set of data behind it, so that when it changes, every number, label and drawing that depends on it changes too. On a phone the control and the thing it changes fit on the screen together.
+
+Text is at least 16px for reading and 13px for anything else, with strong contrast. Words never sit on top of other letters or busy artwork. Everything works at 390px wide, by touch and by keyboard, and with reduced motion. A word is never broken in two to fit its box: make the lettering smaller or the box wider. Text fields, long words and wide rows push a page past the edge of a phone: use `minmax(0, 1fr)` for flexible grid columns, and `min-width: 0` on fields and on the boxes around them.
+
+## 6. Check it
+
+- Plain HTML, CSS and JS. `index.html` is required, links are relative, no build step, and the page is complete before JS runs.
+- Call `render_screenshot` at desktop (`width: 1200, height: 900`) and mobile (`width: 390, height: 844`) and look at both pictures. The renderer loads your Google Fonts, so what you see is what visitors get: fix every element listed under overflow, and look for cut-off titles, letters running under other text, stray shapes and empty areas. Fix what you find.
+- The renderer does not run JS, so trace every handler by reading it. `element.hidden = true` does nothing on an `<svg>`; use `toggleAttribute('hidden', true)`, and make sure no CSS `display` overrides `[hidden]`.
+- Give every inline `<svg>` its own gradients, styles and shapes. The renderer draws each one alone, so a `<use>`, a `url(#...)` or a CSS class that points outside it goes missing in the picture.
+- When it all works, look at both pictures again as the most demanding person in the group, who has never read the request. Say what the idea is in one sentence. Then write down the three weakest things: a part that could be on any site, a line nobody needed to write, a drawing you can't recognise, a place where nothing happens. Fix all three.
+- Read every line under a heading and beside a picture, and delete the ones that describe what is already in view.
+- Check the facts against each other: sums add up, names, prices and hours agree everywhere, and the shop keeps its own rules. Anything about today, such as the date or whether a place is open, is worked out in JS or left off.
+- Call `check_copy` once more on the finished site.
+- Everything in the folder gets published. Delete `copy.md`, notes, test pages and screenshots with `delete_file` before you finish.
 """
 
 
@@ -178,7 +277,7 @@ def build_worker_prompt(
         header = f"[website job for site `{site}` requested by {requester} in #{channel_name}]"
         rules = WEBSITE_JOB_RULES.format(name=site)
         base = "the site already exists and its files are in your workspace: rework it as asked\n" if site_exists else ""
-        return f"{header}\n{rules}{base}\n{task}"
+        return f"{header}\n{rules}{base}\n# The request\n\n{task}"
     base = f"continuing coding job #{continuing}, its files are already in your workspace\n" if continuing else ""
     return f"[coding job \"{title}\" requested by {requester} in #{channel_name}]\n{base}\n{task}"
 

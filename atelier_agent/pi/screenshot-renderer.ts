@@ -28,6 +28,7 @@ export interface ScreenshotResult {
   overflow_elements: string[];
   collisions: [string, string][];
   landmarks: string[];
+  web_fonts?: string[];
   measurement_error?: string;
 }
 
@@ -141,6 +142,9 @@ export function formatScreenshotSummary(result: ScreenshotResult, extraNote?: st
   ];
   if (result.landmarks.length > 0) {
     lines.push(`landmarks: ${result.landmarks.join(" | ")}`);
+  }
+  if (result.web_fonts?.length) {
+    lines.push(`web fonts loaded: ${result.web_fonts.join(", ")}`);
   }
   if (result.measurement_error) {
     lines.push(`measurement note: ${result.measurement_error}`);
