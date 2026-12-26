@@ -112,6 +112,13 @@ REACTION_EVENT_REMINDER = (
     "never casually join in on ⏰, only use ⏰ if the message is truly top-tier and deserves the clockboard]"
 )
 
+CHIME_IN_REMINDER = (
+    "[chiming in: nobody asked you, you just felt like replying to this message, so jump in like any regular would. "
+    "they may be talking to someone else, so don't act like they addressed you or answer on another person's behalf. "
+    "react to what they said, never mention that you're chiming in. text only: no jobs, files, or website tools. "
+    "only output [NO_REPLY] if butting in would genuinely land badly (a private or tense moment, someone hurting)]"
+)
+
 AUTONOMOUS_REACTION_REMINDER = (
     "[autonomous reaction check: Jev flagged a recent message as possibly worth a reaction. "
     "this is completely optional — if it's a false alarm or doesn't genuinely hit for you, just output [NO_REPLY] to turn it down. "
@@ -429,6 +436,7 @@ def build_turn(
     message_id: int | None = None,
     reaction_event: bool = False,
     reaction_reminder: str | None = None,
+    chime_in: bool = False,
 ) -> str:
     attached = f" [{image_count} image{'s' if image_count != 1 else ''} attached]" if image_count else ""
     time_note = ""
@@ -444,7 +452,7 @@ def build_turn(
     if reaction_event:
         reminder = reaction_reminder or REACTION_EVENT_REMINDER
     else:
-        reminder = LENGTH_REMINDER
+        reminder = f"{LENGTH_REMINDER}\n{CHIME_IN_REMINDER}" if chime_in else LENGTH_REMINDER
     # A reminder at the end of every turn holds up over long sessions better than the system prompt alone.
     return header + blocks + prompt + "\n\n" + reminder
 

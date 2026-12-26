@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS user_summon_words (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, word)
 );
+CREATE TABLE IF NOT EXISTS user_quiet (
+  user_id INTEGER PRIMARY KEY,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS message_reactions (
   message_id INTEGER NOT NULL,
   guild_id INTEGER NOT NULL,
@@ -237,6 +241,7 @@ class Store:
         self._summon_cache: dict[int, tuple[str, ...]] = {}
         self._profile_cache: dict[int, tuple[str, str]] = {}
         self._tz_cache: dict[int, str | None] = {}
+        self._quiet_cache: dict[int, bool] = {}
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=NORMAL")
@@ -288,6 +293,28 @@ class Store:
                 self._tz_cache.pop(user_id, None)
                 self._profile_cache.pop(user_id, None)
                 self._summon_cache.pop(user_id, None)
+
+    def is_quiet(self, user_id: int) -> bool:
+        """True when this member doesn't want Nib to reply or react to them unprompted."""
+        with self._lock:
+            cached = self._quiet_cache.get(user_id)
+            if cached is not None:
+                return cached
+            row = self._db.execute("SELECT 1 FROM user_quiet WHERE user_id=?", (user_id,)).fetchone()
+            self._quiet_cache[user_id] = row is not None
+            return row is not None
+
+    def set_quiet(self, user_id: int, quiet: bool) -> None:
+        # Kept when a member opts out, so opting back in later doesn't undo it.
+        with self._lock, self._db:
+            if quiet:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO user_quiet(user_id, updated_at) VALUES (?, ?)",
+                    (user_id, int(time.time())),
+                )
+            else:
+                self._db.execute("DELETE FROM user_quiet WHERE user_id=?", (user_id,))
+            self._quiet_cache[user_id] = quiet
 
     def add_message(self, m: StoredMessage) -> None:
         with self._lock, self._db:

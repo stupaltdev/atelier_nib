@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import random
 import re
 import shutil
 import time
@@ -68,6 +69,7 @@ MAX_REPLY_CHUNKS = 2
 REACTION_COOLDOWN_SECONDS = 180
 REACTION_MAX_AGE_SECONDS = 30 * 60
 REACTION_ENGAGED_CAP = 500
+DEFAULT_CHIME_CHANCE = 3.0
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_JOB_NOTES = 5
@@ -94,6 +96,7 @@ _publish_lock: asyncio.Lock | None = None
 _turn_seq = 0
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
+_chiming_channels: set[int] = set()
 _jev_buffers: dict[int, list[StoredMessage]] = {}
 _jev_tasks: dict[int, asyncio.Task] = {}
 # Finished coding jobs the channel's agent hears about on its next turn.
@@ -270,6 +273,17 @@ def _parse_float_setting(
     if value < minimum or (maximum is not None and value > maximum):
         return default
     return value
+
+
+def _chime_chance() -> float:
+    """Percent chance that Nib replies to a message nobody asked it to reply to."""
+    return _parse_float_setting(
+        "chime_chance", "ATELIER_CHIME_CHANCE", DEFAULT_CHIME_CHANCE, minimum=0.0, maximum=100.0
+    )
+
+
+def _roll_chime_in() -> bool:
+    return random.random() * 100 < _chime_chance()
 
 
 def _jev_config() -> JevConfig:
@@ -559,6 +573,8 @@ async def _apply_pending_reactions(
     channel: discord.abc.Messageable,
     trigger: discord.Message,
     pending: list[PendingReaction],
+    *,
+    unprompted: bool = False,
 ) -> int:
     if not pending:
         return 0
@@ -578,6 +594,8 @@ async def _apply_pending_reactions(
         if target is None:
             continue
         if target.author.id != bot_id and store.opt_status(target.author.id) != "in":
+            continue
+        if unprompted and store.is_quiet(target.author.id):
             continue
         resolved = _resolve_discord_emoji(guild, item.emoji)
         if resolved is None:
@@ -606,6 +624,7 @@ def _build_turn_payload(
     reaction_event: bool,
     use_primary: bool,
     reaction_reminder: str | None = None,
+    chime_in: bool = False,
 ) -> str:
     if use_primary:
         seen = store.last_seen(channel.id)
@@ -663,6 +682,7 @@ def _build_turn_payload(
         message_id=trigger.id,
         reaction_event=reaction_event,
         reaction_reminder=reaction_reminder,
+        chime_in=chime_in,
     )
 
 
@@ -675,12 +695,15 @@ async def _run_turn(
     reply: str = "",
     reaction_event: bool = False,
     reaction_reminder: str | None = None,
+    chime_in: bool = False,
 ) -> int:
     author = author or trigger.author
+    # Nobody asked for these turns, so they fail silently and never start jobs, send files or ping.
+    unprompted = reaction_event or chime_in
     channel = trigger.channel
     config = _config()
     if not _configured(config):
-        if not reaction_event:
+        if not unprompted:
             await trigger.reply(_with_notice(notice, NOT_CONFIGURED), allowed_mentions=NO_MENTIONS)
         return 0
 
@@ -712,6 +735,7 @@ async def _run_turn(
             reaction_event=reaction_event,
             use_primary=use_primary,
             reaction_reminder=reaction_reminder,
+            chime_in=chime_in,
         )
         store.clear_pending_reactions(channel.id, turn_slot)
         store.clear_pending_files(channel.id, turn_slot)
@@ -730,16 +754,18 @@ async def _run_turn(
                     turn,
                     images,
                     turn_slot=turn_slot,
-                    timeout=REACTION_TIMEOUT if reaction_event else None,
+                    timeout=REACTION_TIMEOUT if unprompted else None,
                     channel_public=is_public,
                 )
             return ans
         except AgentError as e:
             answer_error = e
-            return NO_REPLY_TOKEN if reaction_event else f"something went wrong: {e}"
+            if chime_in:
+                print(f"atelier agent: chime-in failed: {e}")
+            return NO_REPLY_TOKEN if unprompted else f"something went wrong: {e}"
         finally:
             pending = store.pop_pending_reactions(channel.id, turn_slot)
-            if reaction_event:
+            if unprompted:
                 store.clear_pending_files(channel.id, turn_slot)
                 store.clear_pending_jobs(channel.id, turn_slot)
             else:
@@ -755,12 +781,13 @@ async def _run_turn(
             return 0
         async with sem:
             answer = await _execute_on_lane([], use_primary=False)
-        return await _apply_pending_reactions(channel, trigger, pending)
+        return await _apply_pending_reactions(channel, trigger, pending, unprompted=True)
 
     use_primary = False
     async with _ChannelTyping(channel):
         images = await _read_images(attachments or [])
-        if not primary_lock.locked() and not runtime.is_primary_busy(channel.id):
+        # Chime-ins stay on an overflow worker so someone pinging Nib meanwhile still gets the primary session.
+        if not chime_in and not primary_lock.locked() and not runtime.is_primary_busy(channel.id):
             use_primary = True
             async with primary_lock:
                 answer = await _execute_on_lane(images, use_primary=True)
@@ -768,7 +795,7 @@ async def _run_turn(
             async with _overflow_sem(channel.id):
                 answer = await _execute_on_lane(images, use_primary=False)
 
-    await _apply_pending_reactions(channel, trigger, pending)
+    await _apply_pending_reactions(channel, trigger, pending, unprompted=unprompted)
     for job in jobs:
         _launch_job(job, trigger, author, config)
     if answer_error is not None and (pending or pending_files) and str(answer_error) == "the agent did not answer":
@@ -784,18 +811,41 @@ async def _run_turn(
         chunks = chunks[:MAX_REPLY_CHUNKS]
         suffix = "\n[truncated]"
         chunks[-1] = chunks[-1][: 2000 - len(suffix)].rstrip() + suffix
+    allowed_mentions = discord.AllowedMentions.none() if chime_in else NO_MENTIONS
     for index, chunk in enumerate(chunks):
         if index == 0:
             if pending_files:
                 files = [discord.File(io.BytesIO(file.data), filename=file.filename) for file in pending_files]
-                sent = await trigger.reply(chunk, files=files, allowed_mentions=NO_MENTIONS)
+                sent = await trigger.reply(chunk, files=files, allowed_mentions=allowed_mentions)
             else:
-                sent = await trigger.reply(chunk, allowed_mentions=NO_MENTIONS)
+                sent = await trigger.reply(chunk, allowed_mentions=allowed_mentions)
         else:
-            sent = await channel.send(chunk, allowed_mentions=NO_MENTIONS)
+            sent = await channel.send(chunk, allowed_mentions=allowed_mentions)
         if not use_primary and sent is not None:
             _mark_overflow_bot_msg(sent.id)
     return 0
+
+
+async def _run_chime_in(
+    trigger: discord.Message, prompt: str, attachments: list[discord.Attachment], reply: str
+) -> None:
+    """Reply to a message nobody asked Nib about, unless Nib is already busy in that channel."""
+    channel_id = trigger.channel.id
+    if (
+        channel_id in _chiming_channels
+        or _channel_lock(channel_id).locked()
+        or runtime.is_primary_busy(channel_id)
+        or _overflow_sem(channel_id).locked()
+    ):
+        return
+    _chiming_channels.add(channel_id)
+    try:
+        await _run_turn(trigger, prompt, attachments=attachments, reply=reply, chime_in=True)
+    except discord.HTTPException as exc:
+        # Usually the message was deleted while Nib was typing.
+        print(f"atelier agent: chime-in reply failed: {exc!r}")
+    finally:
+        _chiming_channels.discard(channel_id)
 
 
 async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
@@ -825,7 +875,7 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
             continue
         if now - msg.created_at > REACTION_MAX_AGE_SECONDS:
             continue
-        if store.opt_status(msg.author_id) != "in":
+        if store.opt_status(msg.author_id) != "in" or store.is_quiet(msg.author_id):
             continue
         seen_ids.add(msg.id)
         eligible.append(msg)
@@ -1484,10 +1534,15 @@ def setup(bot: discord.Bot) -> None:
             summon_matched = _matches_summon_word(
                 message.content, store.get_summon_words(message.author.id)
             )
+        chime_in = False
         if not (mentioned or summon_matched):
-            if is_public and opt_status == "in" and stored_msg is not None:
+            # Nib only engages on its own with opted-in members in public channels who haven't turned it off.
+            if stored_msg is None or store.is_quiet(message.author.id):
+                return
+            chime_in = _roll_chime_in()
+            if not chime_in:
                 _enqueue_jev_message(message.channel, stored_msg)
-            return
+                return
 
         parent = await _replied_to(message)
 
@@ -1528,6 +1583,10 @@ def setup(bot: discord.Bot) -> None:
                 bot_id=_bot.user.id,
             )
 
+        if chime_in:
+            await _run_chime_in(message, prompt, attachments, reply)
+            return
+
         allowed, notice = _can_use(message.author)
         if not allowed:
             await message.reply(OPT_OUT_NOTICE, allowed_mentions=NO_MENTIONS)
@@ -1565,7 +1624,7 @@ def setup(bot: discord.Bot) -> None:
 
         now = time.time()
         age = now - stored_msg.created_at
-        if age > REACTION_MAX_AGE_SECONDS:
+        if age > REACTION_MAX_AGE_SECONDS or store.is_quiet(stored_msg.author_id):
             return
         if payload.message_id in _reaction_engaged:
             return
@@ -1718,7 +1777,24 @@ def setup(bot: discord.Bot) -> None:
         words = store.get_summon_words(ctx.author.id)
         summon_line = ", ".join(f"`{w}`" for w in words) if words else "none"
         await ctx.respond(
-            f"your status: {status}\nyour timezone: {tz_line}\nyour summon words: {summon_line}",
+            f"your status: {status}\nyour timezone: {tz_line}\nyour summon words: {summon_line}\n"
+            f"nib chiming in on you: {'off' if store.is_quiet(ctx.author.id) else 'on'}",
+            ephemeral=True,
+        )
+
+    @agent_group.command(
+        name="chimein", description="Choose whether Nib can reply or react to you without being asked"
+    )
+    async def agent_chimein(
+        ctx: discord.ApplicationContext,
+        mode: discord.Option(str, "off: Nib only engages when you ping or reply to it", choices=["on", "off"]),
+    ):
+        store.set_quiet(ctx.author.id, mode == "off")
+        await ctx.respond(
+            "nib won't reply or react to you on its own anymore. you can still ping it, reply to it, "
+            "or use your summon words. `/agent chimein mode:on` to undo."
+            if mode == "off"
+            else "nib can chime in on your messages now.",
             ephemeral=True,
         )
 
@@ -1938,6 +2014,19 @@ def setup(bot: discord.Bot) -> None:
         await runtime.shutdown_all()
         _prewarm_runtime()
 
+    @admin_group.command(name="chimein", description="View or set how often Nib replies without being asked")
+    async def admin_chimein(
+        ctx: discord.ApplicationContext,
+        chance: discord.Option(
+            float, "percent chance per message (0 turns it off)", min_value=0, max_value=100, required=False
+        ),
+    ):
+        if not await admin_only(ctx):
+            return
+        if chance is not None:
+            store.set_setting("chime_chance", f"{chance:g}")
+        await ctx.respond(f"chime-in chance: {_chime_chance():g}% per message", ephemeral=True)
+
     @admin_group.command(name="workermodel", description="Set the model for background coding workers")
     async def admin_workermodel(
         ctx: discord.ApplicationContext,
@@ -2028,6 +2117,7 @@ def setup(bot: discord.Bot) -> None:
                     f"pages: {config.pages_project} ({'cloudflare configured' if config.cloudflare_account_id and config.cloudflare_api_token else 'cloudflare not configured'})",
                     f"pages domain: {config.pages_domain or 'not set'}",
                     jev_line,
+                    f"chime-in chance: {_chime_chance():g}% per message",
                     f"admins: {admin_count}",
                     f"users in: {stats['users_in']}, users out: {stats['users_out']}",
                     f"messages: {stats['messages']}, memories: {stats['memories']}",

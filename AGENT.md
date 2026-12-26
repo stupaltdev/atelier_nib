@@ -26,7 +26,13 @@ No general filesystem or code execution access. It can read images, sees reactio
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
-- `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.
+- `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent chimein on|off`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.
+- **Chiming in:** Nib sometimes replies on its own. Every message from an opted-in member in a public channel that
+  isn't already meant for Nib has a chance (3% by default, `/agentadmin chimein`) of getting an immediate reply.
+  These replies don't ping, can't start jobs or send files, and are skipped while Nib is busy in that channel.
+  Messages that ping @everyone, @here or a role are left alone. Nib can still decline with `[NO_REPLY]`.
+- `/agent chimein mode:off` stops Nib replying or reacting to you on its own (Jev and joining in on reactions
+  included). Pings, replies and summon words keep working, and nothing stored is deleted, unlike `/agent optout`.
 - First use opts a member in automatically. Opted-out members are not stored and cannot use the bot.
 
 ## Admin dashboard
@@ -35,7 +41,8 @@ No general filesystem or code execution access. It can read images, sees reactio
 
 - `provider name:...` / `model name:...` / `thinking level:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
 - `workermodel name:...` / `workerthinking level:...` (background coding/website workers; worker model defaults to the main model and uses the same provider/key; `high` writes much better websites, at 10 to 25 minutes and roughly 7 to 23 cents each)
-- `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
+- `chimein [chance:0-100]` (percent chance per message that Nib replies without being asked, decimals allowed, `0` turns it off, no value shows the current one)
+- `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, chime-in chance, admin count, stats including dreams & reactions)
 - `jev` (configure TypeSafe's Jev System One reaction spotter: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
