@@ -14,6 +14,11 @@ from typing import Any
 
 from PIL import Image
 
+try:
+    from .webfonts import inline_web_fonts
+except ImportError:  # run directly as a script by the screenshot tool
+    from webfonts import inline_web_fonts
+
 MIN_WIDTH = 200
 MAX_WIDTH = 2000
 DEFAULT_WIDTH = 1200
@@ -220,6 +225,22 @@ def _load_workspace_resources(root_dir: str) -> tuple[Path, dict[str, bytes]]:
     return root, resources
 
 
+# Blitz gives text fields no natural width, so layouts they push off a phone screen look fine. Browsers size them to
+# about 20 characters. `:where()` keeps this weaker than anything the page says.
+_FIELD_DEFAULTS = (
+    "<style>:where(input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],"
+    "input[type=tel],input[type=password],input[type=number]){width:13em}</style>"
+)
+_HEAD_OPEN_RE = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _add_field_defaults(markup: str) -> str:
+    head = _HEAD_OPEN_RE.search(markup)
+    if head is None:
+        return markup
+    return markup[: head.end()] + _FIELD_DEFAULTS + markup[head.end() :]
+
+
 def _wrap_svg_if_needed(markup: str, is_svg_file: bool) -> str:
     if not is_svg_file and not _SVG_START_RE.match(markup):
         return markup
@@ -400,7 +421,8 @@ def render_screenshot(
     if len(html.encode("utf-8")) > MAX_HTML_BYTES:
         raise ValueError(f"html exceeds {MAX_HTML_BYTES} bytes")
 
-    markup = _REMOTE_LINK_RE.sub("", _wrap_svg_if_needed(html, is_svg_file=entry_rel.lower().endswith(".svg")))
+    markup, web_fonts = inline_web_fonts(_wrap_svg_if_needed(html, is_svg_file=entry_rel.lower().endswith(".svg")))
+    markup = _add_field_defaults(_REMOTE_LINK_RE.sub("", markup))
     base_url = f"http://site.local{SITE_PREFIX}{entry_rel}"
 
     def render(render_height: int | None) -> bytes:
@@ -463,6 +485,7 @@ def render_screenshot(
         "full_page": full_page,
         "cropped": cropped,
         "bytes": len(png_bytes),
+        "web_fonts": web_fonts,
         **metrics,
     }
 
