@@ -113,7 +113,9 @@ def render(src: Image.Image, fmt: str, edit, keep: Image.Image | None = None) ->
     """
     animated = fmt == "gif" and getattr(src, "n_frames", 1) > 1
     frames, durations = [], []
-    for frame in ImageSequence.Iterator(src):
+    for i, frame in enumerate(ImageSequence.Iterator(src)):
+        if i == 0 and animated and src.info.get("default_image"):
+            continue  # an APNG's still picture for viewers that can't play it
         frames.append(edit(frame.convert("RGBA")).convert("RGB"))
         durations.append(frame.info.get("duration", 100))
         if not animated:
@@ -258,6 +260,14 @@ def apply_tint(
         return frames_to_gif([tint_frame(f, color, opacity) for f in frames], fps)
     src = open_image(data)
     return render(src, fmt, lambda f: tint_frame(f, color, opacity))
+
+
+def to_gif(data: bytes, is_video: bool) -> io.BytesIO:
+    """Convert an image or a video to a GIF. Transparent parts become white."""
+    if is_video:
+        return frames_to_gif(*decode_video(data))
+    src = open_image(data)
+    return render(src, "gif", lambda f: Image.alpha_composite(Image.new("RGBA", f.size, "white"), f))
 
 
 def find_eyes(frame: Image.Image) -> list[tuple[complex, complex]]:
@@ -438,6 +448,28 @@ async def tint(
 
     ext = "gif" if is_video else EXTENSIONS[output_format]
     await ctx.followup.send(file=discord.File(result, filename=f"tinted.{ext}"))
+
+
+@bot.slash_command(name="gif", description="Turn an image or video into a GIF")
+async def gif(
+    ctx: discord.ApplicationContext,
+    file: discord.Option(discord.Attachment, "The image or video to convert"),
+):
+    content_type = file.content_type or ""
+    is_video = content_type.startswith("video/")
+    if not (is_video or content_type.startswith("image/")):
+        await ctx.respond("That attachment isn't an image or video.", ephemeral=True)
+        return
+
+    await ctx.defer()
+    try:
+        data = await file.read()
+        result = await asyncio.to_thread(to_gif, data, is_video)
+    except Exception as e:
+        await ctx.followup.send(f"Couldn't process that file: {e}")
+        return
+
+    await ctx.followup.send(file=discord.File(result, filename=f"{Path(file.filename).stem}.gif"))
 
 
 @bot.slash_command(name='howgay', description='Let the Atelier bot estimate how much of a homosexual you are')
