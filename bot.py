@@ -7,7 +7,7 @@ import random
 import cv2
 import discord
 import numpy as np
-from PIL import Image, ImageSequence
+from PIL import Image, ImageOps, ImageSequence
 
 from atelier_agent.cog import setup as setup_agent
 
@@ -66,6 +66,21 @@ def load_eyes() -> tuple[Image.Image, list[complex]]:
 
 STICKERS = load_stickers()
 EYES, EYE_ANCHORS = load_eyes()
+
+
+def open_image(data: bytes) -> Image.Image:
+    """Open an uploaded image the way a photo viewer shows it.
+
+    Phones often store photos turned, with an EXIF tag, and add extra pictures such as HDR
+    data (MPO), which are not animation frames. Real animations are left as they are.
+    """
+    image = Image.open(io.BytesIO(data))
+    if image.format == "MPO" or getattr(image, "n_frames", 1) == 1:
+        try:
+            image = ImageOps.exif_transpose(image)  # returns a copy of just the first picture
+        except Exception:  # damaged EXIF data
+            image = image.copy()
+    return image
 
 
 def quantize(frame: Image.Image, keep: Image.Image | None = None) -> Image.Image:
@@ -128,7 +143,7 @@ def render(src: Image.Image, fmt: str, edit, keep: Image.Image | None = None) ->
 def apply_sticker(
     base_bytes: bytes, sticker_path: Path, corner: str, size_pct: float, fmt: str = "gif"
 ) -> io.BytesIO:
-    src = Image.open(io.BytesIO(base_bytes))
+    src = open_image(base_bytes)
     sticker = Image.open(sticker_path).convert("RGBA")
 
     new_w = max(1, round(src.width * size_pct / 100))
@@ -241,7 +256,7 @@ def apply_tint(
     if is_video:
         frames, fps = decode_video(data)
         return frames_to_gif([tint_frame(f, color, opacity) for f in frames], fps)
-    src = Image.open(io.BytesIO(data))
+    src = open_image(data)
     return render(src, fmt, lambda f: tint_frame(f, color, opacity))
 
 
@@ -277,7 +292,7 @@ def place_eyes(frame: Image.Image, pairs: list[tuple[complex, complex]]) -> Imag
 
 
 def apply_healing(base_bytes: bytes, fmt: str = "gif") -> io.BytesIO:
-    src = Image.open(io.BytesIO(base_bytes))
+    src = open_image(base_bytes)
     faces = []
 
     def heal(frame: Image.Image) -> Image.Image:
