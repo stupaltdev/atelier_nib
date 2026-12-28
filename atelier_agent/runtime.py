@@ -57,7 +57,7 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set. `builtin:codemode` is loaded
 # explicitly so sandboxed QuickJS tool-batching scripts are available alongside our tools.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,view_image,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
 # Coding workers write files in their own job workspace, can research/load skills, render static HTML/CSS screenshots, and batch those tools via codemode; they cannot run or install project code.
 WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,check_copy,codemode"
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")

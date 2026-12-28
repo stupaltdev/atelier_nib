@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
+import { hasImages, listRecentImages, loadImages, parseMessageId } from "./message-images.ts";
 import { runRestrictedShell } from "./restricted-shell.ts";
 import { buildScreenshotToolResult, renderScreenshot } from "./screenshot-renderer.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
@@ -170,6 +171,8 @@ interface MemoryRow {
 }
 
 interface MessageRow {
+  message_id: string;
+  images: number;
   channel_name: string;
   author_id: string;
   author_name: string;
@@ -224,6 +227,7 @@ export default function (pi: ExtensionAPI) {
   let turnFiles = 0;
   let turnFileBytes = 0;
   let turnJobs = 0;
+  const viewedImages = new Set<bigint>();
   pi.on("input", (event) => {
     const match = TURN_CTX_RE.exec(event.text);
     if (match) {
@@ -239,6 +243,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("agent_start", () => {
     turnJobs = 0;
+    viewedImages.clear();
     turnReactions = 0;
     turnFiles = 0;
     turnFileBytes = 0;
@@ -447,7 +452,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params) {
       const limit = params.limit ?? 15;
       const channel = params.channel?.replace(/^#/, "");
-      const cols = "m.channel_name, CAST(m.author_id AS TEXT) AS author_id, m.author_name, p.display_name, p.username, m.content, m.created_at";
+      const cols = "CAST(m.id AS TEXT) AS message_id, (SELECT count(*) FROM message_images i WHERE i.message_id = m.id) AS images, m.channel_name, CAST(m.author_id AS TEXT) AS author_id, m.author_name, p.display_name, p.username, m.content, m.created_at";
       const join = "LEFT JOIN user_profiles p ON p.user_id = m.author_id";
       let rows: MessageRow[];
       try {
@@ -474,7 +479,8 @@ export default function (pi: ExtensionAPI) {
         .map((r) => {
           const content = r.content.length > 400 ? `${r.content.slice(0, 397)}...` : r.content;
           const who = formatSpeaker(r.display_name ?? r.author_name, r.author_id, r.username);
-          return `[${dateTime(r.created_at)} UTC] #${r.channel_name} ${who}: ${content}`;
+          const saved = r.images ? ` [${r.images} image${r.images === 1 ? "" : "s"} saved]` : "";
+          return `[${dateTime(r.created_at)} UTC] #${r.channel_name} ${who} [msg:${r.message_id}]: ${content}${saved}`;
         })
         .join("\n");
       return text(truncate(out, 6000));
@@ -738,6 +744,39 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerTool({
+    name: "view_image",
+    label: "View image",
+    description:
+      "Look at the images on a recent message by its id from [msg:...]. Omit message_id to list this channel's saved images. Only recent images are kept.",
+    promptSnippet: "Look at the images on an earlier message by its message id",
+    parameters: Type.Object({
+      message_id: Type.Optional(Type.String({ description: "Discord message id from [msg:...]; omit to list saved images" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const raw = params.message_id?.trim() ?? "";
+      if (!raw) {
+        if (activeChannelId === null) return text("no channel in this session: pass a message_id");
+        return text(truncate(listRecentImages(db, guildId, activeChannelId), 6000));
+      }
+      const messageId = parseMessageId(raw);
+      if (messageId === null) return text(`invalid message_id: ${raw}`);
+      const images = loadImages(db, guildId, messageId);
+      if (images.length === 0) {
+        return text(`no saved image on msg:${messageId}. it may have been cleared; ask them to repost it`);
+      }
+      if (ctx?.model && !ctx.model.input.includes("image")) return text("the current model can't see images");
+      viewedImages.add(messageId);
+      return {
+        content: [
+          { type: "text" as const, text: `images on msg:${messageId}: ${images.map((i) => i.filename).join(", ")}` },
+          ...images.map((i) => ({ type: "image" as const, data: Buffer.from(i.data).toString("base64"), mimeType: i.mime })),
+        ],
+        details: {},
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "react",
     label: "React",
     description:
@@ -751,7 +790,7 @@ export default function (pi: ExtensionAPI) {
         Type.String({ description: "Target Discord message id from [msg:...] (omit for the current message)" }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (activeChannelId === null) return text("reactions are unavailable in this session");
       if (turnReactions >= MAX_REACTIONS_PER_TURN) {
         return text(`already queued ${MAX_REACTIONS_PER_TURN} reactions this turn`);
@@ -765,6 +804,12 @@ export default function (pi: ExtensionAPI) {
       if (rawMid) {
         if (!/^\d+$/.test(rawMid)) return text(`invalid message_id: ${rawMid}`);
         targetId = BigInt(rawMid);
+      }
+      // The triggering message's own images are already in the prompt; its id starts the turn slot.
+      const unseen = targetId !== null && !activeTurnSlot.startsWith(`${targetId}:`) && !viewedImages.has(targetId);
+      const canSee = !ctx?.model || ctx.model.input.includes("image");
+      if (targetId !== null && unseen && canSee && hasImages(db, guildId, targetId)) {
+        return text(`msg:${targetId} has an image. look at it with view_image first, then react`);
       }
       let normalized = raw;
       const customMatch = raw.match(/^<a?:([A-Za-z0-9_]{2,32}):(\d+)>$/) || raw.match(/^:?([A-Za-z0-9_]{2,32}):?$/);

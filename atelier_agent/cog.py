@@ -14,6 +14,7 @@ import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
+from .images import prepare_image
 from .jev import (
     DEFAULT_BASE_URL as JEV_DEFAULT_BASE_URL,
     DEFAULT_BATCH_WAIT_SECONDS,
@@ -63,6 +64,8 @@ NOT_CONFIGURED = "the owner hasn't set up a model yet"
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+DEFAULT_SAVED_IMAGES = 30  # per channel
+IMAGE_SAVE_WAIT_SECONDS = 10
 MAX_SUMMON_WORDS = 10
 MIN_SUMMON_LEN = 2
 MAX_SUMMON_LEN = 40
@@ -106,6 +109,9 @@ _jev_flushes: set[asyncio.Task] = set()
 _job_notes: dict[int, list[str]] = {}
 _job_tasks: set[asyncio.Task] = set()
 _interrupted_jobs: list[CodingJob] = []
+# Images still being saved, by channel, so a turn can wait for the picture someone just posted.
+_image_tasks: dict[int, set[asyncio.Task]] = {}
+_image_sem = asyncio.Semaphore(2)
 
 
 def _strip_no_reply(text: str) -> str:
@@ -564,8 +570,7 @@ def _trim(messages: list[StoredMessage], limit: int) -> list[StoredMessage]:
     return messages
 
 
-async def _read_images(attachments: list[discord.Attachment]) -> list[dict]:
-    """Image attachments as core ImageContent dicts. Core downsizes them before they reach the model."""
+def _eligible_images(attachments: list[discord.Attachment]) -> list[tuple[discord.Attachment, str]]:
     eligible: list[tuple[discord.Attachment, str]] = []
     for attachment in attachments:
         mime = (attachment.content_type or "").split(";")[0].strip()
@@ -574,6 +579,42 @@ async def _read_images(attachments: list[discord.Attachment]) -> list[dict]:
         eligible.append((attachment, mime))
         if len(eligible) == MAX_IMAGES:
             break
+    return eligible
+
+
+async def _save_images(message_id: int, eligible: list[tuple[discord.Attachment, str]], limit: int) -> None:
+    for attachment, _mime in eligible:
+        try:
+            async with _image_sem:
+                prepared = await asyncio.to_thread(prepare_image, await attachment.read())
+            if prepared is not None:
+                data, mime = prepared
+                store.add_image(message_id, attachment.id, attachment.filename, mime, data, limit)
+        except Exception as exc:
+            print(f"atelier agent: couldn't save an image: {exc!r}")
+
+
+def _enqueue_images(channel_id: int, message_id: int, attachments: list[discord.Attachment]) -> None:
+    """Save a stored message's images in the background so Nib can look at them later with view_image."""
+    limit = _parse_int_setting("saved_images", "ATELIER_SAVED_IMAGES", DEFAULT_SAVED_IMAGES, minimum=0)
+    eligible = _eligible_images(attachments)
+    if not eligible or limit == 0:
+        return
+    task = asyncio.create_task(_save_images(message_id, eligible, limit))
+    channel_tasks = _image_tasks.setdefault(channel_id, set())
+    channel_tasks.add(task)
+    task.add_done_callback(channel_tasks.discard)
+
+
+async def _wait_for_images(channel_id: int) -> None:
+    saving = _image_tasks.get(channel_id)
+    if saving:
+        await asyncio.wait(set(saving), timeout=IMAGE_SAVE_WAIT_SECONDS)
+
+
+async def _read_images(attachments: list[discord.Attachment]) -> list[dict]:
+    """Image attachments as core ImageContent dicts. Core downsizes them before they reach the model."""
+    eligible = _eligible_images(attachments)
     if not eligible:
         return []
 
@@ -681,6 +722,7 @@ def _build_turn_payload(
         profiles=profiles,
         reactions=bg_reactions,
         bot_id=bot_id,
+        images=store.image_counts([m.id for m in trimmed]),
     )
     memories_block = format_memories(memories_list, profiles)
     if not reaction_event:
@@ -800,12 +842,15 @@ async def _run_turn(
         if primary_lock.locked() or runtime.is_primary_busy(channel.id) or sem.locked():
             return 0
         async with sem:
-            answer = await _execute_on_lane([], use_primary=False)
+            images = await _read_images(attachments or [])
+            await _wait_for_images(channel.id)
+            answer = await _execute_on_lane(images, use_primary=False)
         return await _apply_pending_reactions(channel, trigger, pending, unprompted=True)
 
     use_primary = False
     async with _ChannelTyping(channel):
         images = await _read_images(attachments or [])
+        await _wait_for_images(channel.id)
         # Chime-ins stay on an overflow worker so someone pinging Nib meanwhile still gets the primary session.
         if not chime_in and not primary_lock.locked() and not runtime.is_primary_busy(channel.id):
             use_primary = True
@@ -1071,6 +1116,7 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
             target_msg,
             autonomous_prompt,
             author=target_msg.author,
+            attachments=target_msg.attachments,
             reaction_event=True,
             reaction_reminder=AUTONOMOUS_REACTION_REMINDER,
         ) > 0
@@ -1599,6 +1645,7 @@ def setup(bot: discord.Bot) -> None:
                 store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             stored_msg = _stored(message, is_bot=is_self)
             store.add_message(stored_msg)
+            _enqueue_images(message.channel.id, message.id, message.attachments)
         if message.author.bot:
             return
 
@@ -1638,6 +1685,7 @@ def setup(bot: discord.Bot) -> None:
             store.upsert_profile(message.author.id, _discord_name(message.author), message.author.name)
             if is_public:
                 store.add_message(_stored(message))
+                _enqueue_images(message.channel.id, message.id, message.attachments)
         await _run_turn(message, prompt, notice=notice, attachments=attachments, reply=reply)
 
     @bot.listen("on_raw_reaction_add")
@@ -1716,7 +1764,13 @@ def setup(bot: discord.Bot) -> None:
             stored_msg.id,
             rx_summary,
         )
-        await _run_turn(target_msg, reaction_prompt, author=reactor, reaction_event=True)
+        await _run_turn(
+            target_msg,
+            reaction_prompt,
+            author=reactor,
+            attachments=target_msg.attachments,
+            reaction_event=True,
+        )
 
     @bot.listen("on_raw_reaction_remove")
     async def _on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
@@ -1741,6 +1795,9 @@ def setup(bot: discord.Bot) -> None:
         content = payload.data.get("content")
         if content is not None:
             store.edit_message(payload.message_id, content)
+        attachments = payload.data.get("attachments")
+        if attachments is not None:
+            store.keep_images(payload.message_id, [int(a["id"]) for a in attachments])
 
     @bot.listen("on_raw_message_delete")
     async def _on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
@@ -1786,6 +1843,8 @@ def setup(bot: discord.Bot) -> None:
                     is_bot=False,
                 )
             )
+            if image is not None:
+                _enqueue_images(message.channel.id, message.id, [image])
         await _run_turn(
             message, prompt, author=ctx.author, notice=notice, attachments=[image] if image else None
         )
