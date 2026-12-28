@@ -465,11 +465,16 @@ async def gif(
     try:
         data = await file.read()
         result = await asyncio.to_thread(to_gif, data, is_video)
-    except Exception as e:
-        await ctx.followup.send(f"Couldn't process that file: {e}")
+    except Exception:
+        await ctx.followup.send("Couldn't read that file. Try another image or video.")
         return
 
-    await ctx.followup.send(file=discord.File(result, filename=f"{Path(file.filename).stem}.gif"))
+    try:
+        await ctx.followup.send(file=discord.File(result, filename=f"{Path(file.filename).stem}.gif"))
+    except discord.HTTPException as e:
+        if e.status != 413 and e.code != 40005:
+            raise
+        await ctx.followup.send("That GIF is too large to upload. Try a smaller image or shorter video.")
 
 
 @bot.slash_command(name='howgay', description='Let the Atelier bot estimate how much of a homosexual you are')
