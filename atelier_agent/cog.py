@@ -3,7 +3,6 @@ import base64
 import io
 import json
 import os
-import random
 import re
 import shutil
 import time
@@ -22,6 +21,8 @@ from .jev import (
     DEFAULT_MAX_CHARS_PER_MESSAGE,
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_MODEL as JEV_DEFAULT_MODEL,
+    DEFAULT_REPLY_CONFIDENCE,
+    REPLY_HINT,
     JevConfig,
     evaluate_batch as jev_evaluate_batch,
 )
@@ -69,7 +70,7 @@ MAX_REPLY_CHUNKS = 2
 REACTION_COOLDOWN_SECONDS = 180
 REACTION_MAX_AGE_SECONDS = 30 * 60
 REACTION_ENGAGED_CAP = 500
-DEFAULT_CHIME_CHANCE = 3.0
+CHIME_COOLDOWN_SECONDS = 180
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_JOB_NOTES = 5
@@ -97,8 +98,10 @@ _turn_seq = 0
 _reaction_cooldowns: dict[int, float] = {}
 _reaction_engaged: OrderedDict[int, float] = OrderedDict()
 _chiming_channels: set[int] = set()
+_chime_cooldowns: dict[int, float] = {}
 _jev_buffers: dict[int, list[StoredMessage]] = {}
 _jev_tasks: dict[int, asyncio.Task] = {}
+_jev_flushes: set[asyncio.Task] = set()
 # Finished coding jobs the channel's agent hears about on its next turn.
 _job_notes: dict[int, list[str]] = {}
 _job_tasks: set[asyncio.Task] = set()
@@ -275,15 +278,24 @@ def _parse_float_setting(
     return value
 
 
-def _chime_chance() -> float:
-    """Percent chance that Nib replies to a message nobody asked it to reply to."""
-    return _parse_float_setting(
-        "chime_chance", "ATELIER_CHIME_CHANCE", DEFAULT_CHIME_CHANCE, minimum=0.0, maximum=100.0
-    )
+def _chime_enabled() -> bool:
+    """Whether Nib may reply to relevant messages nobody asked it to reply to. Jev picks them."""
+    saved = _setting("chime_enabled", "ATELIER_CHIME_ENABLED").lower()
+    if saved:
+        return saved not in {"0", "false", "off", "no"}
+    # Servers that turned chime-ins off back when they were a random chance stay off.
+    return _parse_float_setting("chime_chance", "ATELIER_CHIME_CHANCE", 1.0) > 0
 
 
-def _roll_chime_in() -> bool:
-    return random.random() * 100 < _chime_chance()
+def _chime_status() -> str:
+    if not _chime_enabled():
+        return "chime-ins: off"
+    jev_cfg = _jev_config()
+    if not jev_cfg.configured:
+        return "chime-ins: on, but Jev is off or not set up, so nib won't chime in (`/agentadmin jev`)"
+    if jev_cfg.shadow_mode:
+        return "chime-ins: on, but Jev is in shadow mode, so they are only logged"
+    return "chime-ins: on"
 
 
 def _jev_config() -> JevConfig:
@@ -315,6 +327,13 @@ def _jev_config() -> JevConfig:
             "jev_min_confidence",
             "JEV_MIN_CONFIDENCE",
             DEFAULT_MIN_CONFIDENCE,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        reply_confidence=_parse_float_setting(
+            "jev_reply_confidence",
+            "JEV_REPLY_CONFIDENCE",
+            DEFAULT_REPLY_CONFIDENCE,
             minimum=0.0,
             maximum=1.0,
         ),
@@ -637,8 +656,9 @@ def _build_turn_payload(
         ]
     else:
         # Overflow workers are stateless (--no-session), so give them recent channel history including Nib's replies.
-        # For reactions on older messages, show the latest channel history instead of stopping at the old message id.
-        if reaction_event:
+        # Reactions and chime-ins can come a while after the message, so show the latest channel history instead of
+        # stopping at the old message id.
+        if reaction_event or chime_in:
             background = [m for m in store.recent_messages(channel.id, None, 30) if m.id != trigger.id]
         else:
             background = store.recent_messages(channel.id, trigger.id, 30)
@@ -823,13 +843,57 @@ async def _run_turn(
             sent = await channel.send(chunk, allowed_mentions=allowed_mentions)
         if not use_primary and sent is not None:
             _mark_overflow_bot_msg(sent.id)
-    return 0
+    return len(chunks)
+
+
+async def _prepare_prompt(message: discord.Message) -> tuple[str, list[discord.Attachment], str] | None:
+    """Clean prompt text, attachments and replied-to context for a message, or None if there's nothing to answer."""
+    parent = await _replied_to(message)
+
+    # Images on the message itself, plus the one it replies to ("@Atelier what is this?" on someone's photo),
+    # but only when the parent's author consented: never-users and opted-out members stay out.
+    parent_ok = parent is not None and (
+        parent.author.id in (message.author.id, _bot.user.id)
+        or store.opt_status(parent.author.id) == "in"
+    )
+    if parent_ok and not parent.author.bot:
+        store.upsert_profile(parent.author.id, _discord_name(parent.author), parent.author.name)
+    attachments = list(message.attachments) + (list(parent.attachments) if parent_ok else [])
+    has_image = any(
+        (a.content_type or "").split(";")[0].strip() in IMAGE_TYPES for a in attachments
+    )
+    raw_prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
+    self_role = message.guild.self_role
+    if self_role is not None:
+        raw_prompt = raw_prompt.replace(f"<@&{self_role.id}>", "")
+    prompt = _clean_text(raw_prompt, message).strip()
+    if not prompt and not has_image:
+        return None
+    prompt = prompt or "(no text, just the image)"
+    reply = ""
+    if parent is not None:
+        parent_rx = store.reactions_for_messages([parent.id]).get(parent.id) if parent_ok else None
+        rx_profiles = (
+            store.get_profiles({uid for _, uid in parent_rx}) if parent_rx else None
+        )
+        reply = format_reply(
+            _discord_name(parent.author),
+            parent.author.id,
+            _content_of(parent) if parent_ok else None,
+            parent.author.id == _bot.user.id,
+            author_username=parent.author.name,
+            message_id=parent.id if parent_ok else None,
+            reactions=parent_rx,
+            profiles=rx_profiles,
+            bot_id=_bot.user.id,
+        )
+    return prompt, attachments, reply
 
 
 async def _run_chime_in(
     trigger: discord.Message, prompt: str, attachments: list[discord.Attachment], reply: str
-) -> None:
-    """Reply to a message nobody asked Nib about, unless Nib is already busy in that channel."""
+) -> bool:
+    """Reply to a message nobody asked Nib about, unless Nib is already busy in that channel. True if it replied."""
     channel_id = trigger.channel.id
     if (
         channel_id in _chiming_channels
@@ -837,13 +901,14 @@ async def _run_chime_in(
         or runtime.is_primary_busy(channel_id)
         or _overflow_sem(channel_id).locked()
     ):
-        return
+        return False
     _chiming_channels.add(channel_id)
     try:
-        await _run_turn(trigger, prompt, attachments=attachments, reply=reply, chime_in=True)
+        return await _run_turn(trigger, prompt, attachments=attachments, reply=reply, chime_in=True) > 0
     except discord.HTTPException as exc:
         # Usually the message was deleted while Nib was typing.
         print(f"atelier agent: chime-in reply failed: {exc!r}")
+        return False
     finally:
         _chiming_channels.discard(channel_id)
 
@@ -862,7 +927,9 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         return
 
     now = time.time()
-    if now - _reaction_cooldowns.get(channel_id, 0.0) < REACTION_COOLDOWN_SECONDS:
+    can_react = now - _reaction_cooldowns.get(channel_id, 0.0) >= REACTION_COOLDOWN_SECONDS
+    can_reply = _chime_enabled() and now - _chime_cooldowns.get(channel_id, 0.0) >= CHIME_COOLDOWN_SECONDS
+    if not (can_react or can_reply):
         return
     daily = store.jev_daily_stats()
     if daily["calls"] >= jev_cfg.daily_call_limit:
@@ -889,6 +956,8 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         eligible,
         channel_name=getattr(channel, "name", None) or "unknown",
         profiles=profiles,
+        reactions=can_react,
+        replies=can_reply,
     )
     guild_id = _guild_id or eligible[-1].guild_id
     if result.error:
@@ -930,8 +999,12 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         )
         return
 
+    is_reply = candidate.hint == REPLY_HINT
+    cooldowns = _chime_cooldowns if is_reply else _reaction_cooldowns
     if (
         candidate.message_id in _reaction_engaged
+        # Another batch may have replied or reacted while Jev was reading this one.
+        or cooldowns.get(channel_id, 0.0) > now
         or _channel_lock(channel_id).locked()
         or (runtime is not None and runtime.is_primary_busy(channel_id))
         or _overflow_sem(channel_id).locked()
@@ -952,11 +1025,11 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         return
 
     target_stored = by_id[candidate.message_id]
-    if store.opt_status(target_stored.author_id) != "in":
+    if store.opt_status(target_stored.author_id) != "in" or store.is_quiet(target_stored.author_id):
         return
 
     _mark_reaction_engaged(candidate.message_id, now)
-    _reaction_cooldowns[channel_id] = now
+    cooldowns[channel_id] = time.time()
 
     try:
         target_msg = await channel.fetch_message(candidate.message_id)
@@ -975,28 +1048,32 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         )
         return
 
-    bot_id = _bot.user.id if _bot and _bot.user else None
-    rx_list = store.reactions_for_messages([candidate.message_id]).get(candidate.message_id, [])
-    rx_profiles = store.get_profiles({uid for _, uid in rx_list} | {target_stored.author_id})
-    rx_summary = format_reactions(rx_list, rx_profiles, bot_id)
-    target_profile = rx_profiles.get(target_stored.author_id)
-    autonomous_prompt = build_autonomous_reaction_prompt(
-        target_profile[0] if target_profile else target_stored.author_name,
-        target_stored.author_id,
-        target_profile[1] if target_profile else None,
-        target_stored.content,
-        target_stored.id,
-        jev_hint=candidate.hint,
-        jev_reason=candidate.reason,
-        reactions_summary=rx_summary,
-    )
-    applied = await _run_turn(
-        target_msg,
-        autonomous_prompt,
-        author=target_msg.author,
-        reaction_event=True,
-        reaction_reminder=AUTONOMOUS_REACTION_REMINDER,
-    )
+    if is_reply:
+        prepared = await _prepare_prompt(target_msg)
+        acted = prepared is not None and await _run_chime_in(target_msg, *prepared)
+    else:
+        bot_id = _bot.user.id if _bot and _bot.user else None
+        rx_list = store.reactions_for_messages([candidate.message_id]).get(candidate.message_id, [])
+        rx_profiles = store.get_profiles({uid for _, uid in rx_list} | {target_stored.author_id})
+        rx_summary = format_reactions(rx_list, rx_profiles, bot_id)
+        target_profile = rx_profiles.get(target_stored.author_id)
+        autonomous_prompt = build_autonomous_reaction_prompt(
+            target_profile[0] if target_profile else target_stored.author_name,
+            target_stored.author_id,
+            target_profile[1] if target_profile else None,
+            target_stored.content,
+            target_stored.id,
+            jev_hint=candidate.hint,
+            jev_reason=candidate.reason,
+            reactions_summary=rx_summary,
+        )
+        acted = await _run_turn(
+            target_msg,
+            autonomous_prompt,
+            author=target_msg.author,
+            reaction_event=True,
+            reaction_reminder=AUTONOMOUS_REACTION_REMINDER,
+        ) > 0
     store.record_jev_check(
         guild_id,
         channel_id,
@@ -1005,7 +1082,7 @@ async def _flush_jev_channel(channel: discord.abc.Messageable) -> None:
         hint=candidate.hint,
         reason=candidate.reason,
         confidence=candidate.confidence,
-        outcome="reacted" if applied > 0 else "vetoed",
+        outcome=("replied" if is_reply else "reacted") if acted else "vetoed",
         prompt_tokens=result.prompt_tokens,
         completion_tokens=result.completion_tokens,
     )
@@ -1028,6 +1105,13 @@ def _enqueue_jev_message(channel: discord.abc.Messageable, stored_msg: StoredMes
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
+            # Stop being the channel's waiting task, so new messages start their own batch instead of
+            # cancelling this one while Nib is writing.
+            task = asyncio.current_task()
+            _jev_flushes.add(task)
+            task.add_done_callback(_jev_flushes.discard)
+            if _jev_tasks.get(channel_id) is task:
+                _jev_tasks.pop(channel_id, None)
             await _flush_jev_channel(channel)
         except asyncio.CancelledError:
             raise
@@ -1534,58 +1618,17 @@ def setup(bot: discord.Bot) -> None:
             summon_matched = _matches_summon_word(
                 message.content, store.get_summon_words(message.author.id)
             )
-        chime_in = False
         if not (mentioned or summon_matched):
             # Nib only engages on its own with opted-in members in public channels who haven't turned it off.
             if stored_msg is None or store.is_quiet(message.author.id):
                 return
-            chime_in = _roll_chime_in()
-            if not chime_in:
-                _enqueue_jev_message(message.channel, stored_msg)
-                return
-
-        parent = await _replied_to(message)
-
-        # Images on the message itself, plus the one it replies to ("@Atelier what is this?" on someone's photo),
-        # but only when the parent's author consented: never-users and opted-out members stay out.
-        parent_ok = parent is not None and (
-            parent.author.id in (message.author.id, _bot.user.id)
-            or store.opt_status(parent.author.id) == "in"
-        )
-        if parent_ok and not parent.author.bot:
-            store.upsert_profile(parent.author.id, _discord_name(parent.author), parent.author.name)
-        attachments = list(message.attachments) + (list(parent.attachments) if parent_ok else [])
-        has_image = any(
-            (a.content_type or "").split(";")[0].strip() in IMAGE_TYPES for a in attachments
-        )
-        raw_prompt = message.content.replace(f"<@!{_bot.user.id}>", "").replace(f"<@{_bot.user.id}>", "")
-        if self_role_pinged:
-            raw_prompt = raw_prompt.replace(f"<@&{self_role.id}>", "")
-        prompt = _clean_text(raw_prompt, message).strip()
-        if not prompt and not has_image:
+            _enqueue_jev_message(message.channel, stored_msg)
             return
-        prompt = prompt or "(no text, just the image)"
-        reply = ""
-        if parent is not None:
-            parent_rx = store.reactions_for_messages([parent.id]).get(parent.id) if parent_ok else None
-            rx_profiles = (
-                store.get_profiles({uid for _, uid in parent_rx}) if parent_rx else None
-            )
-            reply = format_reply(
-                _discord_name(parent.author),
-                parent.author.id,
-                _content_of(parent) if parent_ok else None,
-                parent.author.id == _bot.user.id,
-                author_username=parent.author.name,
-                message_id=parent.id if parent_ok else None,
-                reactions=parent_rx,
-                profiles=rx_profiles,
-                bot_id=_bot.user.id,
-            )
 
-        if chime_in:
-            await _run_chime_in(message, prompt, attachments, reply)
+        prepared = await _prepare_prompt(message)
+        if prepared is None:
             return
+        prompt, attachments, reply = prepared
 
         allowed, notice = _can_use(message.author)
         if not allowed:
@@ -2014,18 +2057,16 @@ def setup(bot: discord.Bot) -> None:
         await runtime.shutdown_all()
         _prewarm_runtime()
 
-    @admin_group.command(name="chimein", description="View or set how often Nib replies without being asked")
+    @admin_group.command(name="chimein", description="Let Nib reply to relevant messages without being asked")
     async def admin_chimein(
         ctx: discord.ApplicationContext,
-        chance: discord.Option(
-            float, "percent chance per message (0 turns it off)", min_value=0, max_value=100, required=False
-        ),
+        mode: discord.Option(str, "on or off", choices=["on", "off"], required=False),
     ):
         if not await admin_only(ctx):
             return
-        if chance is not None:
-            store.set_setting("chime_chance", f"{chance:g}")
-        await ctx.respond(f"chime-in chance: {_chime_chance():g}% per message", ephemeral=True)
+        if mode is not None:
+            store.set_setting("chime_enabled", "true" if mode == "on" else "false")
+        await ctx.respond(_chime_status(), ephemeral=True)
 
     @admin_group.command(name="workermodel", description="Set the model for background coding workers")
     async def admin_workermodel(
@@ -2069,7 +2110,7 @@ def setup(bot: discord.Bot) -> None:
             return
         await ctx.send_modal(_PagesModal())
 
-    @admin_group.command(name="jev", description="Configure Jev autonomous reaction spotter")
+    @admin_group.command(name="jev", description="Configure Jev, which picks messages for Nib to reply or react to")
     async def admin_jev(ctx: discord.ApplicationContext):
         if not await admin_only(ctx):
             return
@@ -2097,7 +2138,7 @@ def setup(bot: discord.Bot) -> None:
             jev_mode = "shadow" if jev_cfg.shadow_mode else "on"
             jev_line = (
                 f"jev: {jev_mode} ({jev_cfg.model}, {jev_stats['calls']}/{jev_cfg.daily_call_limit} calls 24h: "
-                f"{jev_stats['candidates']} flagged, {jev_stats['reacted']} reacted, {jev_stats['vetoed']} vetoed)"
+                f"{jev_stats['candidates']} flagged, {jev_stats['replied']} replied, {jev_stats['reacted']} reacted, {jev_stats['vetoed']} vetoed)"
             )
         elif jev_cfg.api_key:
             jev_line = "jev: off"
@@ -2117,7 +2158,7 @@ def setup(bot: discord.Bot) -> None:
                     f"pages: {config.pages_project} ({'cloudflare configured' if config.cloudflare_account_id and config.cloudflare_api_token else 'cloudflare not configured'})",
                     f"pages domain: {config.pages_domain or 'not set'}",
                     jev_line,
-                    f"chime-in chance: {_chime_chance():g}% per message",
+                    _chime_status(),
                     f"admins: {admin_count}",
                     f"users in: {stats['users_in']}, users out: {stats['users_out']}",
                     f"messages: {stats['messages']}, memories: {stats['memories']}",

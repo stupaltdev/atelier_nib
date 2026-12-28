@@ -116,7 +116,8 @@ CHIME_IN_REMINDER = (
     "[chiming in: nobody asked you, you just felt like replying to this message, so jump in like any regular would. "
     "they may be talking to someone else, so don't act like they addressed you or answer on another person's behalf. "
     "react to what they said, never mention that you're chiming in. text only: no jobs, files, or website tools. "
-    "only output [NO_REPLY] if butting in would genuinely land badly (a private or tense moment, someone hurting)]"
+    "only output [NO_REPLY] if someone already covered it, or butting in would genuinely land badly "
+    "(a private or tense moment, someone hurting)]"
 )
 
 AUTONOMOUS_REACTION_REMINDER = (

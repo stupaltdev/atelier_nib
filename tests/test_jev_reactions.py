@@ -149,6 +149,28 @@ class JevSystemOnePayloadAndDecisionTests(unittest.TestCase):
             )
         )
 
+    def test_reply_questions_and_decision(self):
+        msgs = [_msg(1001, "brb"), _msg(1002, "anyone know a good font?")]
+        payload, key_to_id = jev.build_systemone_request(msgs, reactions=False, replies=True)
+        self.assertEqual(set(payload["questions"]), {"reply", "reply_pick"})
+        self.assertNotIn("reply", jev.build_systemone_request(msgs)[0]["questions"])
+
+        answers = {
+            "reply": {"type": "noul", "noul": 0.9},
+            "reply_pick": {"type": "choice", "choice": "m2", "confidence": 0.9},
+            "has_standout": {"type": "noul", "noul": 0.95},
+            "pick": {"type": "choice", "choice": "m1", "confidence": 0.9},
+        }
+        reply = jev.decide_from_answers(answers, key_to_id)
+        self.assertEqual((reply.message_id, reply.hint), (1002, jev.REPLY_HINT))
+
+        # Not worth a reply: the reaction pick still counts.
+        answers["reply"]["noul"] = 0.74
+        reaction = jev.decide_from_answers(answers, key_to_id)
+        self.assertEqual((reaction.message_id, reaction.hint), (1001, "react"))
+        del answers["has_standout"]
+        self.assertIsNone(jev.decide_from_answers(answers, key_to_id))
+
 
 class JevHttpClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_evaluate_batch_calls_typesafe_systemone(self):
@@ -245,6 +267,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cog._jev_buffers.clear()
         cog._jev_tasks.clear()
         cog._reaction_cooldowns.clear()
+        cog._chime_cooldowns.clear()
         cog._reaction_engaged.clear()
         cog._channel_locks.clear()
         cog._channel_overflow_sems.clear()
@@ -257,6 +280,7 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cog._jev_buffers.clear()
         cog._jev_tasks.clear()
         cog._reaction_cooldowns.clear()
+        cog._chime_cooldowns.clear()
         cog._reaction_engaged.clear()
         self._tmp.cleanup()
 
@@ -384,12 +408,14 @@ class JevCogIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         pub = self._make_channel(channel_id=502, public=True)
         cog._reaction_cooldowns[pub.id] = time.time()
+        cog._chime_cooldowns[pub.id] = time.time()
         cog._jev_buffers[pub.id] = [_msg(3002, "hello", channel_id=502)]
         with patch.object(cog, "jev_evaluate_batch", eval_mock):
             await cog._flush_jev_channel(pub)
         eval_mock.assert_not_called()
 
         cog._reaction_cooldowns.clear()
+        cog._chime_cooldowns.clear()
         self.store.set_setting("jev_daily_limit", "1")
         self.store.record_jev_check(1, pub.id, 3, outcome="skip")
         cog._jev_buffers[pub.id] = [_msg(3003, "over budget", channel_id=502)]

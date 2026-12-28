@@ -862,6 +862,7 @@ class Store:
                 " sum(CASE WHEN outcome='reacted' THEN 1 ELSE 0 END),"
                 " sum(CASE WHEN outcome='vetoed' THEN 1 ELSE 0 END),"
                 " sum(CASE WHEN outcome='shadow' THEN 1 ELSE 0 END),"
+                " sum(CASE WHEN outcome='replied' THEN 1 ELSE 0 END),"
                 " sum(prompt_tokens),"
                 " sum(completion_tokens)"
                 " FROM jev_log WHERE created_at >= ?",
@@ -873,8 +874,9 @@ class Store:
             "reacted": int(row[2] or 0),
             "vetoed": int(row[3] or 0),
             "shadow": int(row[4] or 0),
-            "prompt_tokens": int(row[5] or 0),
-            "completion_tokens": int(row[6] or 0),
+            "replied": int(row[5] or 0),
+            "prompt_tokens": int(row[6] or 0),
+            "completion_tokens": int(row[7] or 0),
         }
 
     def stats(self) -> dict[str, int]:

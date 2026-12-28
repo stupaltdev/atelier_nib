@@ -27,8 +27,10 @@ No general filesystem or code execution access. It can read images, sees reactio
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
 - `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent chimein on|off`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.
-- **Chiming in:** Nib sometimes replies on its own. Every message from an opted-in member in a public channel that
-  isn't already meant for Nib has a chance (3% by default, `/agentadmin chimein`) of getting an immediate reply.
+- **Chiming in:** Nib replies on its own to messages where it has something to add, like a question to the whole group
+  or someone talking about Nib. TypeSafe's Jev picks them from small batches of opted-in members' public messages, so
+  this needs `/agentadmin jev` set up. A reply comes about 8 seconds or more after the message, at most one every 3 minutes per channel.
+  Raise `JEV_REPLY_CONFIDENCE` (0 to 1, default 0.75) to make Nib pickier.
   These replies don't ping, can't start jobs or send files, and are skipped while Nib is busy in that channel.
   Messages that ping @everyone, @here or a role are left alone. Nib can still decline with `[NO_REPLY]`.
 - `/agent chimein mode:off` stops Nib replying or reacting to you on its own (Jev and joining in on reactions
@@ -41,9 +43,9 @@ No general filesystem or code execution access. It can read images, sees reactio
 
 - `provider name:...` / `model name:...` / `thinking level:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
 - `workermodel name:...` / `workerthinking level:...` (background coding/website workers; worker model defaults to the main model and uses the same provider/key; `high` writes much better websites, at 10 to 25 minutes and roughly 7 to 23 cents each)
-- `chimein [chance:0-100]` (percent chance per message that Nib replies without being asked, decimals allowed, `0` turns it off, no value shows the current one)
-- `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, chime-in chance, admin count, stats including dreams & reactions)
-- `jev` (configure TypeSafe's Jev System One reaction spotter: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
+- `chimein [mode:on|off]` (whether Nib replies to relevant messages without being asked, on by default, needs Jev; no value shows the current state)
+- `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, chime-in state, admin count, stats including dreams & reactions)
+- `jev` (configure TypeSafe's Jev System One, which picks messages for Nib to reply or react to: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
 - `reset channel:...` (fresh session for a channel)
@@ -146,4 +148,4 @@ inside skill folders, nothing else on disk.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
-- **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When TypeSafe's Jev is configured (`/agentadmin jev` or `TYPESAFE_API_KEY` / `JEV_*` env vars), Jev evaluates small truncated batches of opted-in public messages via `POST /v1/systemone` (`noul` + `choice` questions) and nominates standout candidates to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.
+- **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When TypeSafe's Jev is configured (`/agentadmin jev` or `TYPESAFE_API_KEY` / `JEV_*` env vars), Jev evaluates small truncated batches of opted-in public messages via `POST /v1/systemone` (`noul` + `choice` questions) and nominates one message per batch, to reply to (see Chiming in) or else to react to. Reaction candidates go to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.

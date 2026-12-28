@@ -13,8 +13,10 @@ DEFAULT_BATCH_WAIT_SECONDS = 8.0
 DEFAULT_MIN_CONFIDENCE = 0.7
 DEFAULT_CLOCK_THRESHOLD = 0.8
 DEFAULT_PICK_CONFIDENCE = 0.5
+DEFAULT_REPLY_CONFIDENCE = 0.75
 DEFAULT_DAILY_CALL_LIMIT = 400
 DEFAULT_TIMEOUT_SECONDS = 15.0
+REPLY_HINT = "reply"
 
 # Keep all TypeSafe System One question wording in one place so thresholds and criteria are easy to tune.
 STANDOUT_QUESTION = {
@@ -67,6 +69,24 @@ CATEGORY_QUESTIONS = {
     },
 }
 
+REPLY_QUESTION = {
+    "type": "noul",
+    "instructions": (
+        "Nib is an AI regular in this friend-group Discord chat. Is there a message in `messages` that Nib should "
+        "reply to even though nobody pinged Nib?"
+    ),
+    "criteria": {
+        "true": (
+            "Someone talks about Nib, asks the whole group a question, wants help, opinions or ideas from anyone, "
+            "or shares something that clearly invites a conversation."
+        ),
+        "false": (
+            "Messages aimed at a specific person, questions someone already answered, private or tense moments, "
+            "greetings, short acknowledgements, or routine chatter that needs no answer."
+        ),
+    },
+}
+
 
 @dataclasses.dataclass(frozen=True)
 class JevConfig:
@@ -80,6 +100,7 @@ class JevConfig:
     batch_wait_seconds: float = DEFAULT_BATCH_WAIT_SECONDS
     min_confidence: float = DEFAULT_MIN_CONFIDENCE
     clock_threshold: float = DEFAULT_CLOCK_THRESHOLD
+    reply_confidence: float = DEFAULT_REPLY_CONFIDENCE
     daily_call_limit: int = DEFAULT_DAILY_CALL_LIMIT
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
 
@@ -123,6 +144,8 @@ def build_systemone_request(
     profiles: dict[int, tuple[str, str]] | None = None,
     max_chars: int = DEFAULT_MAX_CHARS_PER_MESSAGE,
     max_messages: int = DEFAULT_MAX_BATCH_MESSAGES,
+    reactions: bool = True,
+    replies: bool = False,
 ) -> tuple[dict | None, dict[str, int]]:
     """Build a TypeSafe System One request payload and a map of stable message keys (m1..mK) to Discord IDs."""
     window = list(messages)[-max_messages:] if max_messages > 0 else []
@@ -145,16 +168,25 @@ def build_systemone_request(
     if not state_messages:
         return None, {}
 
-    questions: dict[str, dict] = {
-        "has_standout": STANDOUT_QUESTION,
-        **CATEGORY_QUESTIONS,
-    }
-    if len(state_messages) > 1:
-        questions["pick"] = {
-            "type": "choice",
-            "instructions": "Which single message in `messages` stands out the most for a reaction?",
-            "criteria": pick_criteria,
-        }
+    questions: dict[str, dict] = {}
+    if reactions:
+        questions.update({"has_standout": STANDOUT_QUESTION, **CATEGORY_QUESTIONS})
+        if len(state_messages) > 1:
+            questions["pick"] = {
+                "type": "choice",
+                "instructions": "Which single message in `messages` stands out the most for a reaction?",
+                "criteria": pick_criteria,
+            }
+    if replies:
+        questions["reply"] = REPLY_QUESTION
+        if len(state_messages) > 1:
+            questions["reply_pick"] = {
+                "type": "choice",
+                "instructions": "Which single message in `messages` should Nib reply to?",
+                "criteria": pick_criteria,
+            }
+    if not questions:
+        return None, {}
 
     payload = {
         "model": model,
@@ -178,6 +210,22 @@ def _noul_value(answers: dict, key: str) -> float:
     return val if 0.0 <= val <= 1.0 else 0.0
 
 
+def _picked_id(answers: dict, key: str, key_to_id: dict[str, int], min_confidence: float) -> int | None:
+    if len(key_to_id) == 1:
+        return next(iter(key_to_id.values()))
+    pick = answers.get(key)
+    if not isinstance(pick, dict):
+        return None
+    choice = pick.get("choice")
+    if not isinstance(choice, str) or choice not in key_to_id:
+        return None
+    try:
+        confidence = float(pick.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        return None
+    return key_to_id[choice] if confidence >= min_confidence else None
+
+
 def decide_from_answers(
     answers: dict,
     key_to_id: dict[str, int],
@@ -185,13 +233,20 @@ def decide_from_answers(
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     clock_threshold: float = DEFAULT_CLOCK_THRESHOLD,
     pick_confidence: float = DEFAULT_PICK_CONFIDENCE,
+    reply_confidence: float = DEFAULT_REPLY_CONFIDENCE,
 ) -> JevCandidate | None:
-    """Apply our decision truth table to Jev's typed System One answers."""
+    """Apply our decision truth table to Jev's typed System One answers. A reply wins over a reaction."""
     if not isinstance(answers, dict) or not key_to_id:
         return None
 
+    reply = _noul_value(answers, "reply")
+    if "reply" in answers and reply >= reply_confidence:
+        reply_id = _picked_id(answers, "reply_pick", key_to_id, pick_confidence)
+        if reply_id is not None:
+            return JevCandidate(reply_id, REPLY_HINT, f"reply={reply:.2f}", round(reply, 4))
+
     standout = _noul_value(answers, "has_standout")
-    if standout < min_confidence:
+    if "has_standout" not in answers or standout < min_confidence:
         return None
 
     sob = _noul_value(answers, "sob")
@@ -215,22 +270,9 @@ def decide_from_answers(
         reason = f"standout={standout:.2f}"
         confidence = round(standout, 4)
 
-    if len(key_to_id) == 1:
-        target_id = next(iter(key_to_id.values()))
-    else:
-        pick = answers.get("pick")
-        if not isinstance(pick, dict):
-            return None
-        choice = pick.get("choice")
-        if not isinstance(choice, str) or choice not in key_to_id:
-            return None
-        try:
-            p_conf = float(pick.get("confidence", 0.0))
-        except (TypeError, ValueError):
-            return None
-        if p_conf < pick_confidence:
-            return None
-        target_id = key_to_id[choice]
+    target_id = _picked_id(answers, "pick", key_to_id, pick_confidence)
+    if target_id is None:
+        return None
 
     return JevCandidate(
         message_id=target_id,
@@ -255,6 +297,8 @@ async def evaluate_batch(
     *,
     channel_name: str = "general",
     profiles: dict[int, tuple[str, str]] | None = None,
+    reactions: bool = True,
+    replies: bool = False,
     session: aiohttp.ClientSession | None = None,
 ) -> JevResult:
     if not config.configured:
@@ -266,6 +310,8 @@ async def evaluate_batch(
         profiles=profiles,
         max_chars=config.max_chars_per_message,
         max_messages=config.max_batch_messages,
+        reactions=reactions,
+        replies=replies,
     )
     if payload is None or not key_to_id:
         return JevResult()
@@ -310,6 +356,7 @@ async def evaluate_batch(
         key_to_id,
         min_confidence=config.min_confidence,
         clock_threshold=config.clock_threshold,
+        reply_confidence=config.reply_confidence,
     )
     return JevResult(
         candidate=candidate,
