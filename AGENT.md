@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking` defaults to `minimal`; models that don't support minimal clamp to `low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `codemode` (sandboxed QuickJS tool batching), `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `view_image`, `send_file`, `render_screenshot`, `run_shell`, `codemode` (sandboxed QuickJS tool batching), `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -24,6 +24,11 @@ No general filesystem or code execution access. It can read images, sees reactio
 - `/ask prompt:... [image:...]`, or mention the bot (including replies with reply-ping enabled), or use one of your personal summon words. Silent replies to the bot (reply-ping off) do not trigger it unless a summon word is present. Messages that ping @everyone, @here or a role are ignored (summon words too) unless they also mention the bot directly or reply-ping it. Pinging the bot's own role (the one Discord creates for it, often with the same name) counts as mentioning the bot.
 - Images: attach up to 4 (png/jpeg/gif/webp, 10 MB each) to the message, or mention the bot in a reply to a message
   with images. The model needs image input (e.g. DeepSeek V4.1 Flash); core resizes large images.
+- Earlier images: Nib can look at images on recent messages too ("@nib what's up with john's code?"). It finds the message in
+  the chat and opens its images with `view_image`. It also looks at a message's images before reacting to it. The newest 30
+  images per channel are kept in `atelier.sqlite` (`ATELIER_SAVED_IMAGES` changes this, 0 turns it off), up to 4 per message,
+  shrunk if large. Only opted-in members' (and Nib's own) images in public channels are saved. They go away when the message is deleted or
+  its author opts out.
 - Replies: when you reply to a message and mention the bot (or use a summon word), it sees that message too. Messages from people who
   haven't opted in stay hidden (same for their images).
 - `/agent optin`, `/agent optout`, `/agent status`, `/agent timezone`, `/agent chimein on|off`, `/agent summon add|remove|list|clear`, `/agent jobs`, `/agent canceljob`.

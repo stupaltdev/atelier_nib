@@ -87,6 +87,20 @@ CREATE TABLE IF NOT EXISTS pending_files (
   turn_slot TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS pending_files_channel ON pending_files(channel_id, turn_slot, id);
+CREATE TABLE IF NOT EXISTS message_images (
+  message_id INTEGER NOT NULL,
+  attachment_id INTEGER NOT NULL,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL,
+  PRIMARY KEY (message_id, attachment_id)
+);
+CREATE INDEX IF NOT EXISTS message_images_channel ON message_images(channel_id, message_id);
+CREATE TRIGGER IF NOT EXISTS message_images_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM message_images WHERE message_id = old.id;
+END;
 CREATE TABLE IF NOT EXISTS guild_emojis (
   guild_id INTEGER NOT NULL,
   emoji_id INTEGER NOT NULL,
@@ -350,6 +364,49 @@ class Store:
         with self._lock, self._db:
             self._db.execute("DELETE FROM message_reactions WHERE message_id=?", (message_id,))
             self._db.execute("DELETE FROM messages WHERE id=?", (message_id,))
+
+    def add_image(
+        self, message_id: int, attachment_id: int, filename: str, mime: str, data: bytes, channel_limit: int
+    ) -> None:
+        """Keep an image with its stored message, dropping the channel's oldest images past channel_limit."""
+        with self._lock, self._db:
+            # Selecting from messages skips the insert if the message was deleted, or its author opted out,
+            # while the image was downloading.
+            self._db.execute(
+                "INSERT OR REPLACE INTO message_images"
+                "(message_id, attachment_id, guild_id, channel_id, filename, mime, data)"
+                " SELECT id, ?, guild_id, channel_id, ?, ?, ? FROM messages WHERE id=?",
+                (attachment_id, filename, mime, data, message_id),
+            )
+            self._db.execute(
+                "DELETE FROM message_images WHERE rowid IN ("
+                " SELECT rowid FROM message_images WHERE channel_id=(SELECT channel_id FROM messages WHERE id=?)"
+                " ORDER BY message_id DESC, attachment_id DESC LIMIT -1 OFFSET ?)",
+                (message_id, channel_limit),
+            )
+
+    def keep_images(self, message_id: int, attachment_ids: Iterable[int]) -> None:
+        """Drop a message's saved images that are no longer attached to it."""
+        ids = list(attachment_ids)
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock, self._db:
+            self._db.execute(
+                f"DELETE FROM message_images WHERE message_id=? AND attachment_id NOT IN ({placeholders})",
+                (message_id, *ids),
+            )
+
+    def image_counts(self, message_ids: Iterable[int]) -> dict[int, int]:
+        ids = list(dict.fromkeys(message_ids))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT message_id, count(*) FROM message_images WHERE message_id IN ({placeholders})"
+                " GROUP BY message_id",
+                ids,
+            ).fetchall()
+        return dict(rows)
 
     def messages_after(self, channel_id: int, after_id: int, limit: int) -> list[StoredMessage]:
         with self._lock:
