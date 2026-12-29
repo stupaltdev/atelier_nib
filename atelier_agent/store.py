@@ -6,6 +6,8 @@ import threading
 import time
 from collections.abc import Iterable
 
+from .mcp import McpServer
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -136,6 +138,11 @@ CREATE TABLE IF NOT EXISTS coding_jobs (
   turn_slot TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS coding_jobs_status ON coding_jobs(status, channel_id, turn_slot);
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  name TEXT PRIMARY KEY,
+  url TEXT NOT NULL,
+  auth_key TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS agent_admins (
   user_id INTEGER PRIMARY KEY,
   added_by INTEGER NOT NULL,
@@ -607,6 +614,27 @@ class Store:
         with self._lock, self._db:
             cur = self._db.execute("DELETE FROM agent_admins")
         return cur.rowcount
+
+    def mcp_servers(self) -> tuple[McpServer, ...]:
+        with self._lock:
+            rows = self._db.execute("SELECT name, url, auth_key FROM mcp_servers ORDER BY name").fetchall()
+        return tuple(McpServer(*row) for row in rows)
+
+    def add_mcp_server(self, name: str, url: str) -> bool:
+        """False if the name is taken: replacing the URL would send the saved key to a different server."""
+        with self._lock, self._db:
+            cur = self._db.execute("INSERT OR IGNORE INTO mcp_servers(name, url) VALUES (?, ?)", (name, url))
+        return cur.rowcount > 0
+
+    def remove_mcp_server(self, name: str) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM mcp_servers WHERE name=?", (name,))
+        return cur.rowcount > 0
+
+    def set_mcp_key(self, name: str, auth_key: str) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute("UPDATE mcp_servers SET auth_key=? WHERE name=?", (auth_key, name))
+        return cur.rowcount > 0
 
     def relevant_memories(
         self,

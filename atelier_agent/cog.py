@@ -27,8 +27,10 @@ from .jev import (
     JevConfig,
     evaluate_batch as jev_evaluate_batch,
 )
+from .mcp import clean_key, clean_name, clean_url
 from .prompt import (
     AUTONOMOUS_REACTION_REMINDER,
+    MCP_PROMPT,
     NO_REPLY_TOKEN,
     SYSTEM_PROMPT,
     build_autonomous_reaction_prompt,
@@ -356,6 +358,7 @@ def _config() -> RuntimeConfig:
     dirs = skill_dirs(data_dir)
     index = skills_prompt(load_skills(dirs))
     model = _setting("model", "ATELIER_MODEL")
+    mcp_servers = store.mcp_servers()
     return RuntimeConfig(
         provider=_setting("provider", "ATELIER_PROVIDER"),
         model=model,
@@ -363,7 +366,7 @@ def _config() -> RuntimeConfig:
         exa_api_key=_setting("exa_api_key", "EXA_API_KEY") or None,
         db_path=store.path,
         data_dir=data_dir,
-        system_prompt=SYSTEM_PROMPT + ("\n" + index + "\n" if index else ""),
+        system_prompt=SYSTEM_PROMPT + (MCP_PROMPT if mcp_servers else "") + ("\n" + index + "\n" if index else ""),
         skill_dirs=dirs,
         guild_id=_guild_id or 0,
         cloudflare_account_id=_setting("cloudflare_account_id", "CLOUDFLARE_ACCOUNT_ID"),
@@ -373,6 +376,7 @@ def _config() -> RuntimeConfig:
         thinking=normalize_thinking_level(_setting("thinking", "ATELIER_THINKING")),
         worker_model=_setting("worker_model", "ATELIER_WORKER_MODEL") or model,
         worker_thinking=normalize_thinking_level(_setting("worker_thinking", "ATELIER_WORKER_THINKING")),
+        mcp_servers=mcp_servers,
     )
 
 
@@ -1469,6 +1473,29 @@ class _KeyModal(discord.ui.Modal):
         _prewarm_runtime()
 
 
+class _McpKeyModal(discord.ui.Modal):
+    def __init__(self, name: str):
+        super().__init__(title="Set MCP auth key")
+        self.name = name
+        self.value = discord.ui.InputText(
+            label=f"auth key for {name}", style=discord.InputTextStyle.long, required=True
+        )
+        self.add_item(self.value)
+
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            key = clean_key(self.value.value)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        if not store.set_mcp_key(self.name, key):
+            await interaction.response.send_message(f"there's no MCP server called `{self.name}`.", ephemeral=True)
+            return
+        await interaction.response.send_message(f"auth key saved for `{self.name}`.", ephemeral=True)
+        await runtime.shutdown_all()
+        _prewarm_runtime()
+
+
 class _PagesModal(discord.ui.Modal):
     def __init__(self):
         super().__init__(title="Configure Cloudflare Pages")
@@ -2286,6 +2313,64 @@ def setup(bot: discord.Bot) -> None:
             file=discord.File(io.BytesIO(data), filename="atelier-messages.jsonl"),
             ephemeral=True,
         )
+
+    mcp_group = admin_group.create_subgroup("mcp", "Manage the remote MCP servers Nib can use")
+
+    async def mcp_name_autocomplete(ctx: discord.AutocompleteContext):
+        if not await _is_admin(ctx.interaction.user):
+            return []
+        query = ctx.value.strip().lower()
+        return [s.name for s in store.mcp_servers() if query in s.name][:25]
+
+    @mcp_group.command(name="add", description="Add a remote MCP server")
+    async def mcp_add(
+        ctx: discord.ApplicationContext,
+        name: discord.Option(str, "short name, like linear"),
+        url: discord.Option(str, "server URL, starting with https://"),
+    ):
+        if not await admin_only(ctx):
+            return
+        try:
+            name, url = clean_name(name), clean_url(url)
+        except ValueError as e:
+            await ctx.respond(str(e), ephemeral=True)
+            return
+        if not store.add_mcp_server(name, url):
+            await ctx.respond(f"`{name}` already exists. remove it first to change its URL.", ephemeral=True)
+            return
+        await ctx.respond(
+            f"added `{name}`. if it needs an auth key, set it with `/agentadmin mcp key`.", ephemeral=True
+        )
+        await runtime.shutdown_all()
+        _prewarm_runtime()
+
+    @mcp_group.command(name="remove", description="Remove an MCP server and its auth key")
+    async def mcp_remove(
+        ctx: discord.ApplicationContext,
+        name: discord.Option(str, "server name", autocomplete=mcp_name_autocomplete),
+    ):
+        if not await admin_only(ctx):
+            return
+        name = name.strip().lower()
+        if not store.remove_mcp_server(name):
+            await ctx.respond("there's no MCP server with that name.", ephemeral=True)
+            return
+        await ctx.respond(f"removed `{name}`.", ephemeral=True)
+        await runtime.shutdown_all()
+        _prewarm_runtime()
+
+    @mcp_group.command(name="key", description="Set an MCP server's auth key")
+    async def mcp_key(
+        ctx: discord.ApplicationContext,
+        name: discord.Option(str, "server name", autocomplete=mcp_name_autocomplete),
+    ):
+        if not await admin_only(ctx):
+            return
+        name = name.strip().lower()
+        if name not in {s.name for s in store.mcp_servers()}:
+            await ctx.respond("there's no MCP server with that name.", ephemeral=True)
+            return
+        await ctx.send_modal(_McpKeyModal(name))
 
     admins_group = admin_group.create_subgroup(
         "admins", "Manage Atelier Nib admins"

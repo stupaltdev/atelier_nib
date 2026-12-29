@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .agent_skills import load_skills, skills_prompt
+from .mcp import McpServer, core_config
 from .prompt import COMPACT_INSTRUCTIONS, DREAM_PROMPT, WORKER_PROMPT
 
 COMPACT_AT_TOKENS = 100_000
@@ -71,11 +72,17 @@ BASE_FLAGS = [
     "-ns",
     "-np",
     "-nc",
-    "--no-mcp",
     "--no-themes",
 ]
+# `-t` doesn't filter MCP tools. Channel children load them only when an admin has added a server, workers never do.
 PI_FLAGS = [*BASE_FLAGS, "-t", ATELIER_TOOLS]
-WORKER_FLAGS = [*BASE_FLAGS, "-t", WORKER_TOOLS]
+WORKER_FLAGS = [*BASE_FLAGS, "--no-mcp", "-t", WORKER_TOOLS]
+
+
+def _mcp_flags(config: "RuntimeConfig") -> list[str]:
+    return ["-e", "builtin:mcp"] if config.mcp_servers else ["--no-mcp"]
+
+
 STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
 # Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
 FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
@@ -101,6 +108,7 @@ class RuntimeConfig:
     thinking: str = "minimal"
     worker_model: str = ""
     worker_thinking: str = "minimal"
+    mcp_servers: tuple[McpServer, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,7 +144,8 @@ class _Child:
 
 
 def scrub_secrets(config: RuntimeConfig, text: str) -> str:
-    for secret in (config.api_key, config.exa_api_key, config.cloudflare_api_token):
+    mcp_keys = [server.auth_key for server in config.mcp_servers]
+    for secret in (config.api_key, config.exa_api_key, config.cloudflare_api_token, *mcp_keys):
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
@@ -313,7 +322,7 @@ class AgentRuntime:
         self._overflow_seq = 0
         self._overflow_sem: asyncio.Semaphore | None = None
         self._bg_tasks: set[asyncio.Task] = set()
-        self._auth_written: tuple[str, str, str] | None = None
+        self._auth_written: tuple | None = None
 
     @property
     def tools_path(self) -> str:
@@ -723,7 +732,7 @@ class AgentRuntime:
         root = Path(config.data_dir) / "pi"
         empty = root / "empty"
         agent_dir = root / "agent"
-        cache_key = (config.data_dir, config.provider, config.api_key)
+        cache_key = (config.data_dir, config.provider, config.api_key, config.mcp_servers)
         if self._auth_written == cache_key and (agent_dir / "auth.json").exists() and empty.is_dir():
             return agent_dir
         for directory in (root, empty, agent_dir):
@@ -733,11 +742,16 @@ class AgentRuntime:
         auth_key = config.api_key.replace("$", "$$")
         if auth_key.startswith("!"):
             auth_key = "$" + auth_key
-        tmp_path = agent_dir / f"auth.json.{os.getpid()}.{id(config)}.tmp"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump({config.provider: {"type": "api_key", "key": auth_key}}, f)
-        os.replace(tmp_path, agent_dir / "auth.json")
+        files = {
+            "auth.json": {config.provider: {"type": "api_key", "key": auth_key}},
+            "mcp.json": core_config(config.mcp_servers),
+        }
+        for name, data in files.items():
+            tmp_path = agent_dir / f"{name}.{os.getpid()}.{id(config)}.tmp"
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp_path, agent_dir / name)
         self._auth_written = cache_key
         return agent_dir
 
@@ -791,6 +805,7 @@ class AgentRuntime:
         args = [
             self.pi_bin,
             *PI_FLAGS,
+            *_mcp_flags(config),
             "--thinking",
             normalize_thinking_level(config.thinking),
             "--provider",
@@ -815,6 +830,7 @@ class AgentRuntime:
         args = [
             self.pi_bin,
             *PI_FLAGS,
+            *_mcp_flags(config),
             "--thinking",
             normalize_thinking_level(config.thinking),
             "--provider",
@@ -1058,6 +1074,11 @@ class AgentRuntime:
                         await self._send(child, {"type": "extension_ui_response", "id": event["id"], "cancelled": True})
                     except AgentError:
                         pass
+                elif event.get("method") == "notify" and event.get("notifyType") in ("warning", "error"):
+                    # Core reports MCP servers that failed to connect this way.
+                    notice = self._safe(child, " ".join(str(event.get("message") or "").split()))[:500]
+                    print(f"atelier agent: {notice}")
+                    _append_pi_log("notice", notice)
                 continue
             if event.get("type") == "extension_error":
                 child.broken = True
