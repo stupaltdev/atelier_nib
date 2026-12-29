@@ -1,13 +1,17 @@
 import asyncio
 import io
+import ipaddress
 import os
+import socket
 import tempfile
 from pathlib import Path
 import random
+import aiohttp
 import cv2
 import discord
 import numpy as np
 from PIL import Image, ImageOps, ImageSequence
+from yarl import URL
 
 from atelier_agent.cog import setup as setup_agent
 
@@ -23,6 +27,9 @@ FACE_MIN_SCORE = 0.7  # YuNet confidence needed to count as a face
 VIDEO_MAX_SECONDS = 10  # longer videos are cut off, to keep the GIF small
 VIDEO_MAX_FPS = 15
 VIDEO_MAX_WIDTH = 480
+LINK_MAX_BYTES = 25 * 1024 * 1024
+LINK_MAX_REDIRECTS = 5
+LINK_TIMEOUT = 20  # seconds, for the whole download including redirects
 
 TINT_COLORS = {
     "atelier pink": "#e43dac",
@@ -41,6 +48,10 @@ EXTENSIONS = {"gif": "gif", "jpeg": "jpg"}
 
 class NoFaceFound(Exception):
     pass
+
+
+class BadLink(Exception):
+    """A link we can't use. Its message is always one of ours, so it's safe to show."""
 
 
 def load_stickers() -> dict[str, Path]:
@@ -113,7 +124,9 @@ def render(src: Image.Image, fmt: str, edit, keep: Image.Image | None = None) ->
     """
     animated = fmt == "gif" and getattr(src, "n_frames", 1) > 1
     frames, durations = [], []
-    for frame in ImageSequence.Iterator(src):
+    for i, frame in enumerate(ImageSequence.Iterator(src)):
+        if i == 0 and animated and src.info.get("default_image"):
+            continue  # an APNG's still picture for viewers that can't play it
         frames.append(edit(frame.convert("RGBA")).convert("RGB"))
         durations.append(frame.info.get("duration", 100))
         if not animated:
@@ -258,6 +271,74 @@ def apply_tint(
         return frames_to_gif([tint_frame(f, color, opacity) for f in frames], fps)
     src = open_image(data)
     return render(src, fmt, lambda f: tint_frame(f, color, opacity))
+
+
+def to_gif(data: bytes, is_video: bool) -> io.BytesIO:
+    """Convert an image or a video to a GIF. Transparent parts become white."""
+    if is_video:
+        return frames_to_gif(*decode_video(data))
+    src = open_image(data)
+    return render(src, "gif", lambda f: Image.alpha_composite(Image.new("RGBA", f.size, "white"), f))
+
+
+def public_socket(addr_info) -> socket.socket:
+    """A socket for a link download, refused unless it's for a public IPv4 address.
+
+    aiohttp calls this with the exact address it's about to connect to, for host names
+    and plain IP addresses alike, so a name can't resolve to something else afterwards.
+    """
+    family, kind, proto, _, address = addr_info
+    ip = ipaddress.ip_address(address[0])
+    if ip.version != 4 or not ip.is_global or ip.is_multicast:
+        raise OSError("not a public IPv4 address")
+    return socket.socket(family, kind, proto)
+
+
+async def download_link(link: str) -> tuple[bytes, bool]:
+    """Download the image or video behind a link: its bytes, and whether it's a video.
+
+    Apart from a wrong type or size, every failure gives the same message, so nobody can
+    use links to explore the network we run in.
+    """
+    failed = BadLink("Couldn't download that link. Try another one.")
+    wrong_type = BadLink("That link has to go straight to an image or video file, not to a web page.")
+    too_large = BadLink(f"That file is too large. Links can be up to {LINK_MAX_BYTES // 1024**2} MB.")
+    try:
+        async with (
+            asyncio.timeout(LINK_TIMEOUT),
+            aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(family=socket.AF_INET, socket_factory=public_socket),
+                cookie_jar=aiohttp.DummyCookieJar(),
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
+            ) as session,
+        ):
+            url = URL(link.strip())
+            for _ in range(LINK_MAX_REDIRECTS + 1):
+                if url.scheme not in ("http", "https") or url.raw_user or url.raw_password:
+                    raise failed
+                async with session.get(url, allow_redirects=False) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        url = url.join(URL(response.headers["Location"]))
+                        continue
+                    if response.status != 200:
+                        raise failed
+                    kind = response.content_type.split("/")[0]
+                    if kind not in ("image", "video"):
+                        raise wrong_type
+                    if (response.content_length or 0) > LINK_MAX_BYTES:
+                        raise too_large
+                    data = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        data += chunk
+                        if len(data) > LINK_MAX_BYTES:
+                            raise too_large
+                    return bytes(data), kind == "video"
+    except BadLink:
+        raise
+    except Exception:
+        pass
+    raise failed
 
 
 def find_eyes(frame: Image.Image) -> list[tuple[complex, complex]]:
@@ -438,6 +519,45 @@ async def tint(
 
     ext = "gif" if is_video else EXTENSIONS[output_format]
     await ctx.followup.send(file=discord.File(result, filename=f"tinted.{ext}"))
+
+
+@bot.slash_command(name="gif", description="Turn an image or video into a GIF")
+async def gif(
+    ctx: discord.ApplicationContext,
+    file: discord.Option(discord.Attachment, "The image or video to convert", required=False),
+    link: discord.Option(str, "Or a link that goes straight to an image or video file", required=False),
+):
+    if file:
+        content_type = file.content_type or ""
+        is_video = content_type.startswith("video/")
+        if not (is_video or content_type.startswith("image/")):
+            await ctx.respond("That attachment isn't an image or video.", ephemeral=True)
+            return
+    elif not link:
+        await ctx.respond("Attach an image or video, or paste a link to one.", ephemeral=True)
+        return
+
+    await ctx.defer()
+    try:
+        if file:
+            data = await file.read()
+        else:
+            data, is_video = await download_link(link)
+        result = await asyncio.to_thread(to_gif, data, is_video)
+    except BadLink as e:
+        await ctx.followup.send(str(e))
+        return
+    except Exception:
+        await ctx.followup.send("Couldn't read that file. Try another image or video.")
+        return
+
+    name = Path(file.filename).stem if file else "converted"
+    try:
+        await ctx.followup.send(file=discord.File(result, filename=f"{name}.gif"))
+    except discord.HTTPException as e:
+        if e.status != 413 and e.code != 40005:
+            raise
+        await ctx.followup.send("That GIF is too large to upload. Try a smaller image or shorter video.")
 
 
 @bot.slash_command(name='howgay', description='Let the Atelier bot estimate how much of a homosexual you are')
