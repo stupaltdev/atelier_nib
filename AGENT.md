@@ -51,6 +51,7 @@ No general filesystem or code execution access. It can read images, sees reactio
 - `chimein [mode:on|off]` (whether Nib replies to relevant messages without being asked, on by default, needs Jev; no value shows the current state)
 - `status` (provider, model, reasoning, worker model/reasoning, key tail, exa key, jev status & 24h stats, chime-in state, admin count, stats including dreams & reactions)
 - `jev` (configure TypeSafe's Jev System One, which picks messages for Nib to reply or react to: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
+- `mcp add name:... url:...` / `mcp remove name:...` / `mcp key name:...` (remote MCP servers, below)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
 - `reset channel:...` (fresh session for a channel)
@@ -58,8 +59,19 @@ No general filesystem or code execution access. It can read images, sees reactio
 - `admins add|remove|clear` (owner only: delegate or revoke `/agentadmin` access for contributors) and `admins list` (owner + admins)
 
 Changing provider, model or keys stops every child process (including one mid-turn) so the next turn uses the new config.
-Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/agent/auth.json` (mode 0600).
+Keys are stored in plain text in `data/atelier.sqlite` and the private `data/pi/agent/auth.json` and `mcp.json` (mode 0600).
 
+
+## MCP servers
+
+Admins can connect remote MCP servers with `/agentadmin mcp add`. Then everyone who can talk to Nib can use their tools.
+
+- Remote only: the URL must be public and start with `https://`. Local (stdio) and old SSE servers don't work.
+- `/agentadmin mcp key` opens a private form. The key is sent as `Authorization: Bearer <key>`. Servers that need an OAuth
+  sign-in or a different header aren't supported.
+- To change a URL, remove the server and add it again. Removing a server deletes its key.
+- Nib calls MCP tools from `codemode` scripts. Background workers don't get them.
+- If a server doesn't connect (bad URL or key), Nib just won't have its tools. The reason is printed in the bot's log.
 
 ## Downloadable files
 
@@ -151,6 +163,6 @@ inside skill folders, nothing else on disk.
 - Opt-in by use. Only members who used the agent have their messages stored, and only in public channels (where `@everyone` has View Channel and Read Message History; private channels and private threads are never indexed, and any previously stored rows for channels that are non-public or become private are purged automatically). Memory saving (`remember`) and dreaming are also disabled in private channels so private context cannot leak into shared server memory.
 - Opting out deletes that member's stored messages, memories, reactions, timezone, and summon words, and blocks further use.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
-  configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
+  configured model provider, Exa when `web_search` is used, any MCP server an admin adds, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
 - **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When TypeSafe's Jev is configured (`/agentadmin jev` or `TYPESAFE_API_KEY` / `JEV_*` env vars), Jev evaluates small truncated batches of opted-in public messages via `POST /v1/systemone` (`noul` + `choice` questions) and nominates one message per batch, to reply to (see Chiming in) or else to react to. Reaction candidates go to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.
