@@ -1634,6 +1634,27 @@ def _start_apollo_watcher() -> ApolloWatcher | None:
             store.clear_pending_files(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
             store.clear_pending_jobs(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
 
+    async def action_turn(prompt: str, policy: dict) -> str:
+        runtime_config = _config()
+        if not _configured(runtime_config):
+            raise ApolloUnavailable(NOT_CONFIGURED)
+        server = pick_mcp_server(runtime_config.mcp_servers, config.mcp_name)
+        if server is None:
+            raise ApolloUnavailable("the Apollo MCP server is not connected, add it with /agentadmin mcp")
+        try:
+            return await runtime.ask_overflow(
+                APOLLO_TURN_CHANNEL_ID,
+                runtime_config,
+                prompt,
+                turn_slot=APOLLO_TURN_SLOT,
+                channel_public=False,
+                apollo_policy={**policy, "server": server.name},
+            )
+        finally:
+            store.clear_pending_reactions(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+            store.clear_pending_files(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+            store.clear_pending_jobs(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+
     async def log_line(line: str) -> None:
         channel = _bot.get_channel(config.log_channel_id) if _bot is not None else None
         if channel is None and _bot is not None:
@@ -1642,7 +1663,8 @@ def _start_apollo_watcher() -> ApolloWatcher | None:
             await channel.send(f"apollo: {line}", allowed_mentions=discord.AllowedMentions.none())
 
     watcher = ApolloWatcher(
-        config, api, store, reply_turn, log=log_line if config.log_channel_id else None
+        config, api, store, reply_turn, log=log_line if config.log_channel_id else None,
+        action_turn=action_turn,
     )
 
     @tasks.loop(seconds=config.poll_seconds)

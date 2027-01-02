@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 
 import aiohttp
 
+from .prompt import APOLLO_KINDNESS_RULE, build_apollo_action_steps
+
 DEFAULT_BASE_URL = "https://friends-mobile-api.asherdipps.chatgpt.site"
 # Nib's Apollo account.
 DEFAULT_USER_ID = "705ef4a7-6fc2-4576-a813-920656ef8f3b"
@@ -27,6 +29,7 @@ REQUEST_TIMEOUT_SECONDS = 20
 HOUR_SECONDS = 3600
 
 ReplyTurn = Callable[[str], Awaitable[str]]
+ActionTurn = Callable[[str, dict], Awaitable[str]]
 LogLine = Callable[[str], Awaitable[None]]
 
 
@@ -60,6 +63,9 @@ class ApolloWatcherConfig:
     reply_groups: bool = False
     reply_limit_per_hour: int = DEFAULT_REPLY_LIMIT_PER_HOUR
     log_channel_id: int = 0
+    allow_actions: bool = False
+    actions_friends_only: bool = False
+    max_actions_per_turn: int = 3
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "ApolloWatcherConfig":
@@ -67,6 +73,8 @@ class ApolloWatcherConfig:
         token = (env.get("APOLLO_SESSION_TOKEN") or "").strip()
         channel = (env.get("APOLLO_LOG_CHANNEL_ID") or "").strip()
         wanted = _flag(env.get("APOLLO_WATCHER_ENABLED"), False)
+        raw_actions = (env.get("APOLLO_MAX_ACTIONS_PER_TURN") or "").strip()
+        max_actions = int(raw_actions) if raw_actions.isascii() and raw_actions.isdigit() and len(raw_actions) < 4 else 3
         return cls(
             # Without a token the watcher can still run through the Apollo MCP server; the caller checks one is connected.
             enabled=wanted,
@@ -83,6 +91,9 @@ class ApolloWatcherConfig:
             ),
             log_channel_id=int(channel) if channel.isdigit() else 0,
             mcp_name=(env.get("APOLLO_MCP_NAME") or "").strip().lower(),
+            allow_actions=(env.get("APOLLO_ALLOW_ACTIONS") or "").strip().lower() in {"1", "true", "on", "yes"},
+            actions_friends_only=_flag(env.get("APOLLO_ACTIONS_FRIENDS_ONLY"), False),
+            max_actions_per_turn=max_actions,
         )
 
 
@@ -213,6 +224,7 @@ def build_reply_prompt(room: dict, last: dict, self_id: str) -> str:
         f"Room id: {room.get('id')}\n"
         f"Latest message seq: {last.get('seq')}\n"
         f"Your Apollo user id: {self_id}\n\n"
+        + APOLLO_KINDNESS_RULE + "\n" +
         "Use the Apollo MCP tools (call them inside codemode, and always await them):\n"
         f"1. Read the chat with apollo_read_chat for roomId {room.get('id')}.\n"
         "2. If the latest message is from someone else and deserves an answer, send exactly one reply with "
@@ -227,6 +239,49 @@ def build_reply_prompt(room: dict, last: dict, self_id: str) -> str:
     )
 
 
+def _dm_peer(room: dict, last: dict, self_id: str) -> tuple[str, str]:
+    """The other person in a DM, if the latest message really came from them."""
+    if is_group(room):
+        return "", ""
+    members = [m for m in room.get("members") or [] if _member_id(m) and _member_id(m) != self_id]
+    if len(members) != 1:
+        return "", ""
+    peer = _member_id(members[0])
+    sender = str(last.get("sender") or "")
+    if sender and sender != peer:
+        return "", ""
+    username = str(members[0].get("username") or "") if isinstance(members[0], dict) else ""
+    return peer, username
+
+
+def build_action_policy(room: dict, last: dict, self_id: str, max_actions: int, rooms: list) -> dict:
+    peer, username = _dm_peer(room, last, self_id)
+    targets: dict[str, str | None] = {}
+    users: dict[str, str] = {}
+    for item in [*rooms, room]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        room_id = str(item["id"]).lower()
+        if is_group(item):
+            targets[room_id] = None
+        else:
+            others = [_member_id(m) for m in item.get("members") or [] if _member_id(m) and _member_id(m) != self_id]
+            if len(others) == 1:
+                targets[room_id] = others[0]
+        for m in item.get("members") or []:
+            if isinstance(m, dict) and m.get("id") and m.get("username"):
+                users[str(m["username"]).lower()] = str(m["id"])
+    return {
+        "server": "",
+        "roomId": str(room["id"]),
+        "peerId": peer,
+        "peerUsername": username,
+        "maxActions": max_actions,
+        "rooms": targets,
+        "users": users,
+    }
+
+
 class ApolloWatcher:
     def __init__(
         self,
@@ -236,11 +291,15 @@ class ApolloWatcher:
         reply_turn: ReplyTurn,
         log: LogLine | None = None,
         clock: Callable[[], float] = time.time,
+        action_turn: ActionTurn | None = None,
     ) -> None:
         self.config = config
         self.api = api
         self.store = store
         self.reply_turn = reply_turn
+        self.action_turn = action_turn
+        self._state: dict = {}
+        self._accepted_now: set[str] = set()
         self.log = log
         self.clock = clock
         self._etag: str | None = None
@@ -283,6 +342,8 @@ class ApolloWatcher:
         return "handled"
 
     async def handle_state(self, state: dict) -> None:
+        self._state = state
+        self._accepted_now = set()
         if self.config.accept_friends:
             await self._accept_friends(state.get("incoming") or [])
         if self.config.auto_reply:
@@ -306,7 +367,28 @@ class ApolloWatcher:
                 await self._log(f"couldn't accept friend request from @{name}: {exc}")
                 continue
             self._accept_failures.pop(user_id, None)
+            self._accepted_now.add(user_id)
             await self._log(f"accepted friend request from @{name}")
+
+    async def _actions_allowed(self, room: dict, last: dict) -> bool:
+        if not self.config.allow_actions or self.action_turn is None:
+            return False
+        peer, _ = _dm_peer(room, last, self.config.user_id)
+        if not peer:
+            return False
+        if not self.config.actions_friends_only:
+            return True
+        friends = self._state.get("friends")
+        if isinstance(friends, list):
+            return peer in {_member_id(f) for f in friends} or peer in self._accepted_now
+        lookup = getattr(self.api, "friend_ids", None)
+        if lookup is None:
+            return False
+        try:
+            return peer in await lookup(peer, self.config.user_id)
+        except ApolloError as exc:
+            print(f"apollo watcher: couldn't check friendship, reply only: {exc}")
+            return False
 
     def _is_own(self, message: dict) -> bool:
         return message.get("sent") is True or str(message.get("sender") or "") == self.config.user_id
@@ -346,8 +428,32 @@ class ApolloWatcher:
                 await self._mark_read(room, seq)
                 await self._log(f"skipped replying in {label}: hourly reply limit reached")
                 return
+            actions = await self._actions_allowed(room, last)
             try:
-                await self.reply_turn(build_reply_prompt(room, last, self.config.user_id))
+                if actions and self.action_turn is not None:
+                    peer, _ = _dm_peer(room, last, self.config.user_id)
+                    policy = build_action_policy(
+                        room, last, self.config.user_id, self.config.max_actions_per_turn,
+                        self._state.get("rooms") or [],
+                    )
+                    prompt = build_reply_prompt(room, last, self.config.user_id)
+                    marker = "Use the Apollo MCP tools (call them inside codemode, and always await them):"
+                    prompt = (
+                        prompt.rsplit(marker, 1)[0]
+                        + build_apollo_action_steps(
+                            room_id, peer, seq, self.store.apollo_handled_seq(room_id),
+                            self.config.max_actions_per_turn,
+                        )
+                    )
+                    await self.action_turn(prompt, policy)
+                else:
+                    prompt = build_reply_prompt(room, last, self.config.user_id)
+                    if self.config.allow_actions:
+                        prompt += (
+                            "\nActions are not enabled for this conversation in this turn. If the sender asks you to do "
+                            "something on Apollo, tell them briefly that you can't do that here."
+                        )
+                    await self.reply_turn(prompt)
             except ApolloUnavailable as exc:
                 self._retry = True
                 if str(exc) != self._unavailable_logged:
@@ -360,6 +466,13 @@ class ApolloWatcher:
                 prev_seq, count = self._attempts.get(room_id, (seq, 0))
                 count = count + 1 if prev_seq == seq else 1
                 self._attempts[room_id] = (seq, count)
+                if actions:
+                    # An action turn may already have sent messages or posted something before failing.
+                    self._attempts.pop(room_id, None)
+                    self.store.apollo_set_handled(room_id, seq)
+                    await self._mark_read(room, seq)
+                    await self._log(f"action turn failed in {label} ({type(exc).__name__}), not retrying to avoid repeating actions")
+                    return
                 if count < MAX_REPLY_ATTEMPTS:
                     self._retry = True
                     await self._log(f"reply turn failed in {label} ({type(exc).__name__}), will retry")
@@ -624,6 +737,41 @@ class McpApolloApi:
                 seen.add(str(user_id))
                 incoming.append({"id": str(user_id), "username": item.get("name") or ""})
         return incoming
+
+    async def friend_ids(self, peer: str, self_id: str) -> set[str]:
+        """Look for read-only evidence that peer is a friend. The current Apollo MCP has no complete friends list."""
+        found: set[str] = set()
+
+        notes = await self.call_tool("apollo_list_notes", {})
+        items = notes.get("notes", []) if isinstance(notes, dict) else notes if isinstance(notes, list) else []
+        for note in items or []:
+            if isinstance(note, dict):
+                owner = _member_id(note.get("owner"))
+                if owner and owner != self_id:
+                    found.add(owner)
+        if peer in found:
+            return found
+
+        stories_data = await self.call_tool("apollo_list_stories", {})
+        stories = (stories_data.get("stories", []) if isinstance(stories_data, dict)
+                   else stories_data if isinstance(stories_data, list) else [])
+        own_story = ""
+        for story in stories or []:
+            if not isinstance(story, dict):
+                continue
+            author = _member_id(story.get("author"))
+            if author == self_id and not own_story and story.get("id"):
+                own_story = str(story["id"])
+            elif author and story.get("public") in (False, 0):
+                found.add(author)
+        if peer in found or not own_story:
+            return found
+        shared = await self.call_tool("apollo_get_story_share_recipients", {"storyId": own_story})
+        if isinstance(shared, dict):
+            for key in ("recipients", "sent"):
+                for user in shared.get(key) or []:
+                    found.add(_member_id(user))
+        return found
 
     async def accept_friend(self, user_id: str) -> None:
         await self.call_tool("apollo_accept_friend", {"userId": user_id})
