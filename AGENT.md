@@ -166,3 +166,43 @@ inside skill folders, nothing else on disk.
   configured model provider, Exa when `web_search` is used, any MCP server an admin adds, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
 - **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When TypeSafe's Jev is configured (`/agentadmin jev` or `TYPESAFE_API_KEY` / `JEV_*` env vars), Jev evaluates small truncated batches of opted-in public messages via `POST /v1/systemone` (`noul` + `choice` questions) and nominates one message per batch, to reply to (see Chiming in) or else to react to. Reaction candidates go to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.
+
+## Apollo Social watcher
+
+By default Nib only touches Apollo Social when someone on Discord asks it to, through the Apollo MCP server
+an admin connects with `/agentadmin mcp`. The optional watcher lets Nib friend back and answer DMs on Apollo by itself.
+
+**Setup:** connect the Apollo MCP with `/agentadmin mcp add` (and `/agentadmin mcp key` if it needs one), set
+`APOLLO_WATCHER_ENABLED=true`, and restart the bot. That's all. If `APOLLO_SESSION_TOKEN` is also set, the watcher
+calls the Apollo API directly instead, which is preferred when a token is available.
+
+Once started, it checks Apollo every `APOLLO_POLL_SECONDS` (default 30).
+
+- **With a token:** it calls `GET /state` with the saved ETag. When nothing changed Apollo answers 304, and the watcher
+  stops there without running the model. Incoming friend requests come from `incoming` in `/state`.
+- **Without a token (MCP mode):** it uses the connected MCP server whose name contains `apollo`, or the one named by
+  `APOLLO_MCP_NAME`. It calls that server's tools directly over MCP streamable HTTP, with no model: `apollo_list_chats`
+  for rooms with their unread state and messages, and `apollo_list_friend_requests` for pending incoming friend requests. If the server is older and doesn't have that tool,
+  it falls back to `apollo_list_notifications` (notifications of kind `request`), which may miss some requests. It hashes the result to tell whether anything
+  changed, ignoring fields that change on their own like `lastSeen`. If no Apollo MCP server is connected at startup,
+  the watcher stays off and says so in the log. A server added later is picked up after a restart.
+
+- **Friend requests:** incoming requests are accepted without the model (`POST /links { user, action: "accept" }`, or
+  `apollo_accept_friend` in MCP mode). Turn this off with `APOLLO_AUTO_ACCEPT_FRIENDS=false`. In the notification fallback, an old
+  request notification whose request is no longer pending just fails to accept and is dropped after 3 tries.
+- **DM replies:** an unread DM whose latest message isn't from nib gets one headless agent turn on a spare pi worker.
+  The turn uses nib's usual persona and the Apollo MCP tools: it reads the chat with `apollo_read_chat`, sends at most one
+  reply with `apollo_send_message`, and marks the chat read. The watcher then marks the chat read itself. Turn replies
+  off with `APOLLO_AUTO_REPLY=false`. Group chats are skipped unless `APOLLO_REPLY_GROUPS=true`.
+  Replies always need the Apollo MCP connected, in both modes.
+- **No double replies:** the latest message seq handled in each room is saved in `atelier.sqlite`, so a message is never
+  answered twice, even after a restart. A failed turn is retried on the next polls, up to 3 attempts, then the chat is
+  marked read and left alone. If no model or no MCP server is set up, the chat stays unread until that is fixed.
+- **Rate cap:** at most `APOLLO_REPLY_LIMIT_PER_HOUR` reply turns per person per hour (default 10, 0 for no limit).
+  Messages over the cap are marked read without a reply, so they aren't retried.
+- **Log channel:** set `APOLLO_LOG_CHANNEL_ID` to post a short line to a Discord channel for each accepted request,
+  handled chat, skipped reply or failure.
+
+When the watcher is first turned on, DMs that are already unread get answered too. The session token is never passed
+to the pi processes. `APOLLO_USER_ID` overrides nib's Apollo user id, and `APOLLO_API_BASE` overrides the API base URL
+in token mode.

@@ -14,6 +14,14 @@ import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
+from .apollo_watcher import (
+    ApolloApi,
+    ApolloUnavailable,
+    ApolloWatcher,
+    ApolloWatcherConfig,
+    McpApolloApi,
+    pick_mcp_server,
+)
 from .images import prepare_image
 from .jev import (
     DEFAULT_BASE_URL as JEV_DEFAULT_BASE_URL,
@@ -92,6 +100,7 @@ store: Store | None = None
 runtime: AgentRuntime | None = None
 _bot: discord.Bot | None = None
 _guild_id: int | None = None
+_apollo_watcher: ApolloWatcher | None = None
 _channel_locks: dict[int, asyncio.Lock] = {}
 _channel_overflow_sems: dict[int, asyncio.Semaphore] = {}
 _overflow_bot_msgs: OrderedDict[int, None] = OrderedDict()
@@ -1272,7 +1281,7 @@ async def _publish_site(config: RuntimeConfig, site_name: str) -> str:
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
+        if key not in {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN", "APOLLO_SESSION_TOKEN"}
     }
     env["ATELIER_SITE_DIR"] = str(Path(config.data_dir) / "websites")
     env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
@@ -1581,6 +1590,85 @@ class _JevModal(discord.ui.Modal):
         )
 
 
+# Channel id and turn slot for Apollo watcher turns. Overflow workers carry no Discord channel, and the
+# slot keeps anything the turn queues apart from real channel turns.
+APOLLO_TURN_CHANNEL_ID = 0
+APOLLO_TURN_SLOT = "apollo"
+
+
+def _start_apollo_watcher() -> ApolloWatcher | None:
+    config = ApolloWatcherConfig.from_env()
+    if not config.enabled:
+        return None
+    if config.mode == "token":
+        api = ApolloApi(config)
+        via = "the Apollo API"
+    else:
+        server = pick_mcp_server(store.mcp_servers(), config.mcp_name)
+        if server is None:
+            which = f"named `{config.mcp_name}`" if config.mcp_name else "with 'apollo' in its name"
+            print(
+                f"apollo watcher: APOLLO_WATCHER_ENABLED is set but there is no APOLLO_SESSION_TOKEN and no connected "
+                f"MCP server {which}, watcher off (connect the Apollo MCP with /agentadmin mcp, then restart)"
+            )
+            return None
+        api = McpApolloApi(server.url, server.auth_key, include_friends=config.accept_friends)
+        via = f"the {server.name} MCP server"
+
+    async def reply_turn(prompt: str) -> str:
+        runtime_config = _config()
+        if not _configured(runtime_config):
+            raise ApolloUnavailable(NOT_CONFIGURED)
+        if not runtime_config.mcp_servers:
+            raise ApolloUnavailable("no MCP server is connected, add the Apollo MCP with /agentadmin mcp")
+        try:
+            return await runtime.ask_overflow(
+                APOLLO_TURN_CHANNEL_ID,
+                runtime_config,
+                prompt,
+                turn_slot=APOLLO_TURN_SLOT,
+                channel_public=False,
+            )
+        finally:
+            store.clear_pending_reactions(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+            store.clear_pending_files(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+            store.clear_pending_jobs(APOLLO_TURN_CHANNEL_ID, APOLLO_TURN_SLOT)
+
+    async def log_line(line: str) -> None:
+        channel = _bot.get_channel(config.log_channel_id) if _bot is not None else None
+        if channel is None and _bot is not None:
+            channel = await _bot.fetch_channel(config.log_channel_id)
+        if channel is not None:
+            await channel.send(f"apollo: {line}", allowed_mentions=discord.AllowedMentions.none())
+
+    watcher = ApolloWatcher(
+        config, api, store, reply_turn, log=log_line if config.log_channel_id else None
+    )
+
+    @tasks.loop(seconds=config.poll_seconds)
+    async def _apollo_poll():
+        try:
+            await watcher.poll_once()
+        except Exception as exc:
+            print(f"apollo watcher: poll failed: {type(exc).__name__}")
+
+    @_apollo_poll.before_loop
+    async def _apollo_wait_ready():
+        await _bot.wait_until_ready()
+
+    _apollo_poll.start()
+    print(
+        f"apollo watcher: on, polling every {config.poll_seconds:g}s through {via} "
+        f"(accept friends: {'on' if config.accept_friends else 'off'}, "
+        f"auto reply: {'on' if config.auto_reply else 'off'})"
+    )
+    return watcher
+
+
+def _flag_set(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "on", "yes"}
+
+
 def setup(bot: discord.Bot) -> None:
     global store, runtime, _bot, _guild_id
 
@@ -1604,6 +1692,7 @@ def setup(bot: discord.Bot) -> None:
 
     @bot.listen("on_ready")
     async def _start_reaper():
+        global _apollo_watcher
         if not _reaper.is_running():
             _reaper.start()
         guild = bot.get_guild(_guild_id)
@@ -1611,6 +1700,8 @@ def setup(bot: discord.Bot) -> None:
         await _purge_non_public_channels(guild)
         _prewarm_runtime()
         await _report_interrupted_jobs()
+        if _apollo_watcher is None:
+            _apollo_watcher = _start_apollo_watcher()
 
     @bot.listen("on_guild_emojis_update")
     async def _on_guild_emojis_update(guild: discord.Guild, _before, _after):

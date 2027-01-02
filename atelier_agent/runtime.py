@@ -83,7 +83,7 @@ def _mcp_flags(config: "RuntimeConfig") -> list[str]:
     return ["-e", "builtin:mcp"] if config.mcp_servers else ["--no-mcp"]
 
 
-STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
+STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN", "APOLLO_SESSION_TOKEN"}
 # Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
 FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
 # Methods whose RPC answer is awaited by the child; everything else is fire and forget.
