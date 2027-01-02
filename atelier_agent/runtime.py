@@ -1,6 +1,7 @@
 """pi --mode rpc runtime: one child process per Discord channel."""
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -155,9 +156,12 @@ _scrub = scrub_secrets
 
 
 def _wrap_turn(
-    channel_id: int, turn_slot: str, message: str, *, channel_public: bool = True
+    channel_id: int, turn_slot: str, message: str, *, channel_public: bool = True, apollo_policy: dict | None = None
 ) -> str:
     vis = "public" if channel_public else "private"
+    if apollo_policy is not None:
+        encoded = base64.urlsafe_b64encode(json.dumps(apollo_policy, separators=(",", ":")).encode()).decode().rstrip("=")
+        message = f"[[atelier_apollo:{encoded}]]\n{message}"
     return f"[[atelier_ctx:{channel_id}:{vis}:{turn_slot}]]\n{message}"
 
 
@@ -479,9 +483,12 @@ class AgentRuntime:
         turn_slot: str = "",
         timeout: float | None = None,
         channel_public: bool = True,
+        apollo_policy: dict | None = None,
     ) -> str:
         """Run a concurrent turn on a pooled stateless (--no-session) pi worker so bursts don't queue."""
-        wrapped = _wrap_turn(channel_id, turn_slot, message, channel_public=channel_public)
+        wrapped = _wrap_turn(
+            channel_id, turn_slot, message, channel_public=channel_public, apollo_policy=apollo_policy
+        )
         effective_timeout = TURN_TIMEOUT if timeout is None else timeout
         async with self._get_overflow_sem():
             child = await self._acquire_overflow(config)

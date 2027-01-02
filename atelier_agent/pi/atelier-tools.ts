@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ApolloSendGuard } from "./apollo-guard.ts";
+import { ApolloActionGuard, parseApolloActionPolicy } from "./apollo-actions.ts";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { hasImages, listRecentImages, loadImages, parseMessageId } from "./message-images.ts";
 import { runRestrictedShell } from "./restricted-shell.ts";
@@ -230,6 +231,7 @@ export default function (pi: ExtensionAPI) {
   let turnJobs = 0;
   const viewedImages = new Set<bigint>();
   const apolloGuard = new ApolloSendGuard();
+  const apolloActions = new ApolloActionGuard();
   pi.on("input", (event) => {
     const match = TURN_CTX_RE.exec(event.text);
     if (match) {
@@ -237,18 +239,44 @@ export default function (pi: ExtensionAPI) {
       activeChannelPublic = match[2] !== "private";
       activeTurnSlot = match[3];
       apolloGuard.startTurn(activeTurnSlot);
+      apolloActions.reset();
+      if (activeTurnSlot === "apollo" && activeChannelId === 0n) {
+        const actions = parseApolloActionPolicy(match[4]);
+        if (actions) {
+          apolloActions.reset(actions.policy);
+          return { action: "transform" as const, text: actions.text };
+        }
+      }
       return { action: "transform" as const, text: match[4] };
     }
     activeChannelId = envChannelId;
     activeChannelPublic = true;
     activeTurnSlot = "";
     apolloGuard.startTurn("");
+    apolloActions.reset();
     return { action: "continue" as const };
   });
   // Also fires for MCP calls made inside codemode scripts.
   pi.on("tool_call", (event) => {
-    const reason = apolloGuard.check(event.toolName, event.input);
+    const reason = apolloActions.active
+      ? apolloActions.check(event.toolName, event.input)
+      : apolloGuard.check(event.toolName, event.input);
     return reason ? { block: true, reason } : undefined;
+  });
+  pi.on("tool_result", (event) => {
+    const note = apolloActions.observe(event);
+    if (!note) return undefined;
+    const block = { type: "text" as const, text: note };
+    const structured = event.structuredContent;
+    const next = structured && typeof structured === "object" && !Array.isArray(structured)
+      ? { ...structured, content: [...(Array.isArray(structured.content) ? structured.content : []), block] }
+      : undefined;
+    return {
+      content: [...event.content, block],
+      details: event.details,
+      ...(next ? { structuredContent: next } : {}),
+      isError: event.isError,
+    };
   });
   pi.on("agent_start", () => {
     turnJobs = 0;

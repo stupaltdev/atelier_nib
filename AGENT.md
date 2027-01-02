@@ -169,8 +169,9 @@ inside skill folders, nothing else on disk.
 
 ## Apollo Social watcher
 
-**No spamming:** in any turn, Nib can message only one Apollo chat, at most 3 times (once in watcher turns).
+**No spamming:** by default, in any turn Nib can message only one Apollo chat, at most 3 times (once in watcher turns).
 `atelier_agent/pi/apollo-guard.ts` blocks further `apollo_send_*` calls in code, whatever anyone asks for.
+The exception is opt-in Apollo DM actions, described below, which are limited by `atelier_agent/pi/apollo-actions.ts`.
 
 By default Nib only touches Apollo Social when someone on Discord asks it to, through the Apollo MCP server
 an admin connects with `/agentadmin mcp`. The optional watcher lets Nib friend back and answer DMs on Apollo by itself.
@@ -198,8 +199,26 @@ Once started, it checks Apollo every `APOLLO_POLL_SECONDS` (default 30).
   reply with `apollo_send_message`, and marks the chat read. The watcher then marks the chat read itself. Turn replies
   off with `APOLLO_AUTO_REPLY=false`. Group chats are skipped unless `APOLLO_REPLY_GROUPS=true`.
   Replies always need the Apollo MCP connected, in both modes.
+- **Actions from Apollo DMs (opt-in):** off by default. Set `APOLLO_ALLOW_ACTIONS=true` and restart to let people who DM
+  nib on Apollo ask it to add a friend, DM someone, react, post a story and do other similar Apollo actions.
+  It is off by default so that updating an existing watcher doesn't change what strangers can ask nib to do.
+  This applies only to DMs; group chats (when `APOLLO_REPLY_GROUPS=true`) still get replies only.
+  The prompt tells nib to act only on clear new requests from that DM's sender, and to refuse spam, harassment, slurs,
+  mass messages, group blasts and repeated messages. A tool-call guard in the pi worker enforces an allowlist:
+  account settings, sessions, blocks, deletions and blasts can't be used, nor can Discord or other non-Apollo tools.
+  `APOLLO_MAX_ACTIONS_PER_TURN` (default 3) caps actions per turn, counting each recipient separately; 0 allows no actions.
+  One reply back to the sender doesn't count against it. Failed action calls count too.
+  If the Apollo MCP returns `Rate limited...`, further actions are blocked and nib tells the requester to slow down.
+  A failed action turn is not retried, because it may already have done something.
+  Set `APOLLO_ACTIONS_FRIENDS_ONLY=true` (default `false`) to allow actions only for nib's friends; everyone else still gets
+  a normal reply. In token mode this checks the exact `friends` list from `/state`. The current Apollo MCP doesn't list all
+  friends, so in MCP mode nib only recognizes a friend who has an active note or a friends-only story, or whom one of nib's
+  own active stories can be shared with. If none of those confirm it, the turn is reply-only. Use token mode if the
+  friends-only setting needs to recognize every friend.
+- **No insults:** every Apollo watcher turn, whether reply-only or with actions, tells nib never to insult or name-call
+  anyone (for example calling someone a "loser"), even when asked or as a joke.
 - **No double replies:** the latest message seq handled in each room is saved in `atelier.sqlite`, so a message is never
-  answered twice, even after a restart. A failed turn is retried on the next polls, up to 3 attempts, then the chat is
+  answered twice, even after a restart. A failed reply-only turn is retried on the next polls, up to 3 attempts, then the chat is
   marked read and left alone. If no model or no MCP server is set up, the chat stays unread until that is fixed.
 - **Rate cap:** at most `APOLLO_REPLY_LIMIT_PER_HOUR` reply turns per person per hour (default 10, 0 for no limit).
   Messages over the cap are marked read without a reply, so they aren't retried.

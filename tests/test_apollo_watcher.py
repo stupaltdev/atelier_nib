@@ -100,7 +100,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(no_token.mode, "mcp")
 
     def test_on_with_flag_and_token(self):
-        cfg = ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "true", "APOLLO_SESSION_TOKEN": "x"})
+        cfg = ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "true", "APOLLO_SESSION_TOKEN": "secret-session-token"})
         self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.poll_seconds, 30.0)
         self.assertTrue(cfg.accept_friends)
@@ -108,7 +108,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.reply_groups)
         self.assertEqual(cfg.user_id, NIB)
         self.assertEqual(cfg.mode, "token")
-        self.assertNotIn("x", repr(cfg))
+        self.assertNotIn("secret-session-token", repr(cfg))
 
     def test_overrides(self):
         cfg = ApolloWatcherConfig.from_env({
