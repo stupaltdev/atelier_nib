@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, extname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { ApolloSendGuard } from "./apollo-guard.ts";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { hasImages, listRecentImages, loadImages, parseMessageId } from "./message-images.ts";
 import { runRestrictedShell } from "./restricted-shell.ts";
@@ -228,18 +229,26 @@ export default function (pi: ExtensionAPI) {
   let turnFileBytes = 0;
   let turnJobs = 0;
   const viewedImages = new Set<bigint>();
+  const apolloGuard = new ApolloSendGuard();
   pi.on("input", (event) => {
     const match = TURN_CTX_RE.exec(event.text);
     if (match) {
       activeChannelId = BigInt(match[1]);
       activeChannelPublic = match[2] !== "private";
       activeTurnSlot = match[3];
+      apolloGuard.startTurn(activeTurnSlot);
       return { action: "transform" as const, text: match[4] };
     }
     activeChannelId = envChannelId;
     activeChannelPublic = true;
     activeTurnSlot = "";
+    apolloGuard.startTurn("");
     return { action: "continue" as const };
+  });
+  // Also fires for MCP calls made inside codemode scripts.
+  pi.on("tool_call", (event) => {
+    const reason = apolloGuard.check(event.toolName, event.input);
+    return reason ? { block: true, reason } : undefined;
   });
   pi.on("agent_start", () => {
     turnJobs = 0;
