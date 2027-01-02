@@ -182,13 +182,13 @@ Once started, it checks Apollo every `APOLLO_POLL_SECONDS` (default 30).
   stops there without running the model. Incoming friend requests come from `incoming` in `/state`.
 - **Without a token (MCP mode):** it uses the connected MCP server whose name contains `apollo`, or the one named by
   `APOLLO_MCP_NAME`. It calls that server's tools directly over MCP streamable HTTP, with no model: `apollo_list_chats`
-  for rooms with their unread state and messages, and `apollo_list_notifications` for friend requests (notifications of
-  kind `request`, since the MCP has no tool that lists incoming requests). It hashes the result to tell whether anything
+  for rooms with their unread state and messages, and `apollo_list_friend_requests` for pending incoming friend requests. If the server is older and doesn't have that tool,
+  it falls back to `apollo_list_notifications` (notifications of kind `request`), which may miss some requests. It hashes the result to tell whether anything
   changed, ignoring fields that change on their own like `lastSeen`. If no Apollo MCP server is connected at startup,
   the watcher stays off and says so in the log. A server added later is picked up after a restart.
 
 - **Friend requests:** incoming requests are accepted without the model (`POST /links { user, action: "accept" }`, or
-  `apollo_accept_friend` in MCP mode). Turn this off with `APOLLO_AUTO_ACCEPT_FRIENDS=false`. In MCP mode, an old
+  `apollo_accept_friend` in MCP mode). Turn this off with `APOLLO_AUTO_ACCEPT_FRIENDS=false`. In the notification fallback, an old
   request notification whose request is no longer pending just fails to accept and is dropped after 3 tries.
 - **DM replies:** an unread DM whose latest message isn't from nib gets one headless agent turn on a spare pi worker.
   The turn uses nib's usual persona and the Apollo MCP tools: it reads the chat with `apollo_read_chat`, sends at most one

@@ -1612,7 +1612,7 @@ def _start_apollo_watcher() -> ApolloWatcher | None:
                 f"MCP server {which}, watcher off (connect the Apollo MCP with /agentadmin mcp, then restart)"
             )
             return None
-        api = McpApolloApi(server.url, server.auth_key)
+        api = McpApolloApi(server.url, server.auth_key, include_friends=config.accept_friends)
         via = f"the {server.name} MCP server"
 
     async def reply_turn(prompt: str) -> str:

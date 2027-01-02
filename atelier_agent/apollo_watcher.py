@@ -94,6 +94,23 @@ class ApolloError(Exception):
     """An Apollo request failed. The message never includes the session token."""
 
 
+def _missing_tool(name: str, message: str, code=None) -> bool:
+    if code in (-32601, -32602) and name in message and any(
+        word in message.lower() for word in ("not found", "unknown tool")
+    ):
+        return True
+    low = message.lower()
+    return name.lower() in low and (
+        f"tool {name.lower()} not found" in low
+        or f"unknown tool: {name.lower()}" in low
+        or f"unknown tool {name.lower()}" in low
+    )
+
+
+class ApolloToolMissing(ApolloError):
+    """The connected MCP server doesn't offer this tool (an older server version)."""
+
+
 class ApolloApi:
     """The few Apollo calls the watcher makes itself. Replies are sent by the agent through the MCP."""
 
@@ -396,11 +413,15 @@ def pick_mcp_server(servers, name: str = ""):
     return next((s for s in servers if "apollo" in s.name), None)
 
 
-def _tool_payload(result: dict):
+def _tool_payload(result: dict, name: str = ""):
     """Decode a tools/call result. Apollo tools return their JSON as one text block."""
     if result.get("isError"):
         texts = [c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict)]
-        raise ApolloError("Apollo MCP tool failed: " + (" ".join(texts)[:200] or "unknown error"))
+        error = " ".join(texts)[:200] or "unknown error"
+        # The Apollo server reports an unknown tool as a tool error: "MCP error -32602: Tool <name> not found".
+        if name and _missing_tool(name, error):
+            raise ApolloToolMissing(f"Apollo MCP tool failed: {error}")
+        raise ApolloError(f"Apollo MCP tool failed: {error}")
     if isinstance(result.get("structuredContent"), (dict, list)):
         return result["structuredContent"]
     for block in result.get("content") or []:
@@ -441,15 +462,24 @@ def _parse_mcp_response(content_type: str, body: str, request_id: int) -> dict:
 class McpApolloApi:
     """Talks to the Apollo MCP server admins connected, over streamable HTTP, with no model involved.
 
-    Polling uses apollo_list_chats (rooms with unread state and messages). The MCP has no tool that lists
-    incoming friend requests, so those come from apollo_list_notifications items with kind "request".
-    Stale request notifications are harmless: accepting when no request is pending fails with 403.
+    Polling uses apollo_list_chats (rooms with unread state and messages) and apollo_list_friend_requests.
+    Older servers without apollo_list_friend_requests fall back to apollo_list_notifications items with
+    kind "request", which may miss some pending requests.
     """
 
     PROTOCOL_VERSION = "2025-03-26"
 
-    def __init__(self, url: str, auth_key: str = "", session: aiohttp.ClientSession | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        auth_key: str = "",
+        session: aiohttp.ClientSession | None = None,
+        *,
+        include_friends: bool = True,
+    ) -> None:
         self.url = url
+        self.include_friends = include_friends
+        self._friend_fallback_logged = False
         self._auth_key = auth_key
         self._session = session
         self._owns_session = session is None
@@ -541,16 +571,42 @@ class McpApolloApi:
                     raise ApolloError("Apollo MCP session expired")
                 if "error" in reply:
                     message = reply["error"].get("message", "") if isinstance(reply["error"], dict) else ""
+                    code = reply["error"].get("code") if isinstance(reply["error"], dict) else None
+                    if code == -32601 or _missing_tool(name, str(message), code):
+                        raise ApolloToolMissing(f"Apollo MCP {name} error: {str(message)[:200]}")
                     raise ApolloError(f"Apollo MCP {name} error: {str(message)[:200]}")
                 result = reply.get("result")
                 if not isinstance(result, dict):
                     raise ApolloError(f"Apollo MCP {name} returned no result")
-                return _tool_payload(result)
+                return _tool_payload(result, name)
         raise ApolloError("Apollo MCP session expired")
 
     async def get_state(self, etag: str | None) -> tuple[int, str | None, dict | None]:
         chats = await self.call_tool("apollo_list_chats", {})
         rooms = chats.get("rooms", []) if isinstance(chats, dict) else chats if isinstance(chats, list) else []
+        incoming: list[dict] = []
+        if not self.include_friends:
+            return 200, None, {"rooms": rooms, "incoming": incoming}
+        try:
+            requests = await self.call_tool("apollo_list_friend_requests", {})
+        except ApolloToolMissing:
+            if not self._friend_fallback_logged:
+                self._friend_fallback_logged = True
+                print("apollo watcher: MCP server has no apollo_list_friend_requests, falling back to notifications")
+            return 200, None, {"rooms": rooms, "incoming": await self._incoming_from_notifications()}
+        self._friend_fallback_logged = False
+        if not isinstance(requests, dict) or not isinstance(requests.get("incoming"), list):
+            raise ApolloError("Apollo MCP apollo_list_friend_requests returned an unexpected result")
+        for user in requests["incoming"]:
+            if isinstance(user, dict) and user.get("userId"):
+                incoming.append({
+                    "id": str(user["userId"]),
+                    "username": user.get("username") or "",
+                    "name": user.get("name") or "",
+                })
+        return 200, None, {"rooms": rooms, "incoming": incoming}
+
+    async def _incoming_from_notifications(self) -> list[dict]:
         incoming: list[dict] = []
         try:
             notes = await self.call_tool("apollo_list_notifications", {"newFirst": True})
@@ -567,7 +623,7 @@ class McpApolloApi:
             if user_id and str(user_id) not in seen:
                 seen.add(str(user_id))
                 incoming.append({"id": str(user_id), "username": item.get("name") or ""})
-        return 200, None, {"rooms": rooms, "incoming": incoming}
+        return incoming
 
     async def accept_friend(self, user_id: str) -> None:
         await self.call_tool("apollo_accept_friend", {"userId": user_id})

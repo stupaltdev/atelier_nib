@@ -416,7 +416,7 @@ def _dumps(obj):
     return json.dumps(obj)
 
 
-def _tools(rooms=(), notifications=()):
+def _tools(rooms=(), notifications=(), friend_requests=(), legacy=False):
     calls = []
 
     def list_chats(args):
@@ -435,8 +435,22 @@ def _tools(rooms=(), notifications=()):
         calls.append(("apollo_mark_chat_read", args))
         return _tool_result({"ok": True})
 
+    def list_friend_requests(args):
+        calls.append(("apollo_list_friend_requests", args))
+        if legacy:
+            # Live older servers return an MCP tool error for an unknown tool.
+            return {
+                "jsonrpc": "2.0",
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "MCP error -32602: Tool apollo_list_friend_requests not found"}],
+                },
+            }
+        return _tool_result({"incoming": list(friend_requests), "outgoing": []})
+
     return calls, {
         "apollo_list_chats": list_chats,
+        "apollo_list_friend_requests": list_friend_requests,
         "apollo_list_notifications": list_notifications,
         "apollo_accept_friend": accept,
         "apollo_mark_chat_read": mark,
@@ -462,7 +476,7 @@ class McpApiTests(unittest.IsolatedAsyncioTestCase):
             {"kind": "request", "actor": PEER, "name": "pal"},
             {"kind": "message", "actor": "other"},
             {"kind": "request", "actor": {"id": "u9"}, "name": "nine"},
-        ])
+        ], legacy=True)
         session = FakeMcpSession(tools, sse=True)
         api = McpApolloApi("https://apollo.example/mcp", "mcp-key", session=session)
         status, etag, state = await api.get_state(None)
@@ -470,7 +484,8 @@ class McpApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["rooms"][0]["id"], "room-1")
         self.assertEqual(state["incoming"], [{"id": PEER, "username": "pal"}, {"id": "u9", "username": "nine"}])
         methods = [p.get("method") for p, _ in session.requests]
-        self.assertEqual(methods, ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        self.assertEqual(methods, ["initialize", "notifications/initialized", "tools/call", "tools/call", "tools/call"])
+        self.assertEqual([name for name, _ in calls], ["apollo_list_chats", "apollo_list_friend_requests", "apollo_list_notifications"])
         self.assertEqual(session.requests[0][1]["Authorization"], "Bearer mcp-key")
         self.assertIn("text/event-stream", session.requests[0][1]["Accept"])
         self.assertEqual(session.requests[2][1]["Mcp-Session-Id"], "s1")
@@ -507,17 +522,61 @@ class McpApiTests(unittest.IsolatedAsyncioTestCase):
         body = 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\ndata: {"jsonrpc":"2.0","id":4,"result":{}}\n\n'
         self.assertEqual(_parse_mcp_response("text/event-stream", body, 4)["id"], 4)
 
+    async def test_friend_requests_jsonrpc_missing_tool_falls_back(self):
+        calls, tools = _tools(notifications=[{"kind": "request", "actor": "u1", "name": "one"}], legacy=True)
+        tools["apollo_list_friend_requests"] = lambda args: {
+            "jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}
+        }
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools, sse=True))
+        _, _, state = await api.get_state(None)
+        self.assertEqual(state["incoming"], [{"id": "u1", "username": "one"}])
+
+    async def test_friend_requests_other_errors_do_not_fall_back(self):
+        calls, tools = _tools(notifications=[{"kind": "request", "actor": "u1", "name": "one"}])
+        tools["apollo_list_friend_requests"] = lambda args: _tool_result(None, error=True)
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools, sse=True))
+        with self.assertRaises(ApolloError):
+            await api.get_state(None)
+        tools["apollo_list_friend_requests"] = lambda args: _tool_result({"unexpected": []})
+        with self.assertRaises(ApolloError):
+            await api.get_state(None)
+        self.assertFalse(any(name == "apollo_list_notifications" for name, _ in calls))
+
+    async def test_fallback_picks_up_server_upgrade(self):
+        calls, tools = _tools(notifications=[], legacy=True)
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools, sse=True))
+        _, _, state = await api.get_state(None)
+        self.assertEqual(state["incoming"], [])
+        tools["apollo_list_friend_requests"] = lambda args: _tool_result({
+            "incoming": [{"userId": "u2", "username": None, "name": "Two"}],
+            "outgoing": [{"userId": "u3", "username": "three", "name": "Three"}],
+        })
+        calls.clear()
+        _, _, state = await api.get_state(None)
+        self.assertEqual(state["incoming"], [{"id": "u2", "username": "", "name": "Two"}])
+        self.assertEqual(calls, [("apollo_list_chats", {})])
+
+    async def test_skips_friend_poll_when_accepting_is_disabled(self):
+        calls, tools = _tools()
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools), include_friends=False)
+        await api.get_state(None)
+        self.assertEqual(calls, [("apollo_list_chats", {})])
+
 
 class McpWatcherTests(WatcherTestCase):
     async def test_mcp_mode_accepts_friends_and_replies(self):
         calls, tools = _tools(
             rooms=[_dm(messages=[_msg(5)])],
-            notifications=[{"kind": "request", "actor": "u1", "name": "one"}],
+            friend_requests=[{"userId": "u1", "username": "one", "name": "One", "created": 100}],
+            notifications=[{"kind": "request", "actor": "stale", "name": "stale"}],
         )
         api = McpApolloApi("https://apollo.example/mcp", "k", session=FakeMcpSession(tools))
         w = self.watcher(api)
         self.assertEqual(await w.poll_once(), "handled")
         self.assertIn(("apollo_accept_friend", {"userId": "u1"}), calls)
+        self.assertNotIn(("apollo_accept_friend", {"userId": "stale"}), calls)
+        self.assertIn(("apollo_list_friend_requests", {}), calls)
+        self.assertFalse(any(name == "apollo_list_notifications" for name, _ in calls))
         self.assertEqual(len(self.turns), 1)
         self.assertIn(("apollo_mark_chat_read", {"roomId": "room-1", "through": 5}), calls)
         # Nothing changed: the hashed poll result is a no-op.
