@@ -169,6 +169,9 @@ inside skill folders, nothing else on disk.
 
 ## Apollo Social watcher
 
+**No spamming:** in any turn, Nib can message only one Apollo chat, at most 3 times (once in watcher turns).
+`atelier_agent/pi/apollo-guard.ts` blocks further `apollo_send_*` calls in code, whatever anyone asks for.
+
 By default Nib only touches Apollo Social when someone on Discord asks it to, through the Apollo MCP server
 an admin connects with `/agentadmin mcp`. The optional watcher lets Nib friend back and answer DMs on Apollo by itself.
 
