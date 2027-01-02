@@ -1,7 +1,9 @@
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import atelier_agent.cog as cog
 from atelier_agent.apollo_watcher import (
@@ -92,7 +94,10 @@ class ConfigTests(unittest.TestCase):
     def test_off_by_default(self):
         self.assertFalse(ApolloWatcherConfig.from_env({}).enabled)
         self.assertFalse(ApolloWatcherConfig.from_env({"APOLLO_SESSION_TOKEN": "x"}).enabled)
-        self.assertFalse(ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "true"}).enabled)
+        # Enabled without a token means MCP mode; startup then checks an Apollo MCP server is connected.
+        no_token = ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "true"})
+        self.assertTrue(no_token.enabled)
+        self.assertEqual(no_token.mode, "mcp")
 
     def test_on_with_flag_and_token(self):
         cfg = ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "true", "APOLLO_SESSION_TOKEN": "x"})
@@ -102,6 +107,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.auto_reply)
         self.assertFalse(cfg.reply_groups)
         self.assertEqual(cfg.user_id, NIB)
+        self.assertEqual(cfg.mode, "token")
         self.assertNotIn("x", repr(cfg))
 
     def test_overrides(self):
@@ -342,6 +348,204 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 class CogHookTests(unittest.TestCase):
     def test_start_is_noop_when_disabled(self):
         self.assertIsNone(cog._start_apollo_watcher())
+
+
+
+from atelier_agent.apollo_watcher import ApolloError, McpApolloApi, _parse_mcp_response, pick_mcp_server
+from atelier_agent.mcp import McpServer
+
+
+def _tool_result(data, error=False):
+    result = {"content": [{"type": "text", "text": json.dumps(data)}]}
+    if error:
+        result = {"content": [{"type": "text", "text": "Request unavailable."}], "isError": True}
+    return {"jsonrpc": "2.0", "result": result}
+
+
+class _McpResponse:
+    def __init__(self, status, headers, body=""):
+        self.status = status
+        self.headers = headers
+        self._body = body
+
+    async def text(self):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakeMcpSession:
+    """Answers initialize and tools/call. Tool replies can be JSON or SSE."""
+
+    closed = False
+
+    def __init__(self, tools, sse=False, expire_once=False):
+        self.tools = tools
+        self.sse = sse
+        self.expire_once = expire_once
+        self.requests: list[tuple[dict, dict]] = []
+        self.sessions = 0
+
+    def post(self, url, headers, json):
+        payload = json
+        self.requests.append((payload, dict(headers)))
+        method = payload.get("method")
+        if method == "initialize":
+            self.sessions += 1
+            body = {"jsonrpc": "2.0", "id": payload["id"], "result": {"protocolVersion": "2025-03-26"}}
+            return _McpResponse(200, {"Content-Type": "application/json", "Mcp-Session-Id": f"s{self.sessions}"}, _dumps(body))
+        if method == "notifications/initialized":
+            return _McpResponse(202, {}, "")
+        if self.expire_once:
+            self.expire_once = False
+            return _McpResponse(404, {}, "")
+        name = payload["params"]["name"]
+        reply = self.tools[name](payload["params"].get("arguments") or {})
+        reply = {**reply, "id": payload["id"]}
+        if self.sse:
+            text = f"event: message\ndata: {_dumps(reply)}\n\n"
+            return _McpResponse(200, {"Content-Type": "text/event-stream"}, text)
+        return _McpResponse(200, {"Content-Type": "application/json"}, _dumps(reply))
+
+
+def _dumps(obj):
+    return json.dumps(obj)
+
+
+def _tools(rooms=(), notifications=()):
+    calls = []
+
+    def list_chats(args):
+        calls.append(("apollo_list_chats", args))
+        return _tool_result({"count": len(rooms), "rooms": list(rooms)})
+
+    def list_notifications(args):
+        calls.append(("apollo_list_notifications", args))
+        return _tool_result({"items": list(notifications), "more": False})
+
+    def accept(args):
+        calls.append(("apollo_accept_friend", args))
+        return _tool_result({"ok": True})
+
+    def mark(args):
+        calls.append(("apollo_mark_chat_read", args))
+        return _tool_result({"ok": True})
+
+    return calls, {
+        "apollo_list_chats": list_chats,
+        "apollo_list_notifications": list_notifications,
+        "apollo_accept_friend": accept,
+        "apollo_mark_chat_read": mark,
+    }
+
+
+class McpPickTests(unittest.TestCase):
+    def test_pick_by_name(self):
+        servers = [McpServer("weather", "https://w.example/mcp"), McpServer("apollo-social", "https://a.example/mcp", "k")]
+        self.assertEqual(pick_mcp_server(servers).name, "apollo-social")
+        self.assertEqual(pick_mcp_server(servers, "weather").name, "weather")
+        self.assertIsNone(pick_mcp_server(servers, "missing"))
+        self.assertIsNone(pick_mcp_server([servers[0]]))
+
+    def test_mcp_name_override_from_env(self):
+        cfg = ApolloWatcherConfig.from_env({"APOLLO_WATCHER_ENABLED": "1", "APOLLO_MCP_NAME": "MyApollo"})
+        self.assertEqual(cfg.mcp_name, "myapollo")
+
+
+class McpApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initialize_session_auth_and_sse(self):
+        calls, tools = _tools(rooms=[_dm(messages=[_msg(5)])], notifications=[
+            {"kind": "request", "actor": PEER, "name": "pal"},
+            {"kind": "message", "actor": "other"},
+            {"kind": "request", "actor": {"id": "u9"}, "name": "nine"},
+        ])
+        session = FakeMcpSession(tools, sse=True)
+        api = McpApolloApi("https://apollo.example/mcp", "mcp-key", session=session)
+        status, etag, state = await api.get_state(None)
+        self.assertEqual((status, etag), (200, None))
+        self.assertEqual(state["rooms"][0]["id"], "room-1")
+        self.assertEqual(state["incoming"], [{"id": PEER, "username": "pal"}, {"id": "u9", "username": "nine"}])
+        methods = [p.get("method") for p, _ in session.requests]
+        self.assertEqual(methods, ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        self.assertEqual(session.requests[0][1]["Authorization"], "Bearer mcp-key")
+        self.assertIn("text/event-stream", session.requests[0][1]["Accept"])
+        self.assertEqual(session.requests[2][1]["Mcp-Session-Id"], "s1")
+        # Second poll reuses the session.
+        await api.get_state(None)
+        self.assertEqual(session.sessions, 1)
+
+    async def test_accept_and_mark_read_call_tools(self):
+        calls, tools = _tools()
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools))
+        await api.accept_friend("u1")
+        await api.mark_read("room-1", 7, "marker")
+        self.assertEqual(calls, [
+            ("apollo_accept_friend", {"userId": "u1"}),
+            ("apollo_mark_chat_read", {"roomId": "room-1", "through": 7, "reminder": "marker"}),
+        ])
+
+    async def test_expired_session_reinitializes(self):
+        calls, tools = _tools()
+        session = FakeMcpSession(tools, expire_once=True)
+        api = McpApolloApi("https://apollo.example/mcp", "", session=session)
+        await api.accept_friend("u1")
+        self.assertEqual(session.sessions, 2)
+        self.assertEqual(calls, [("apollo_accept_friend", {"userId": "u1"})])
+
+    async def test_tool_error_raises(self):
+        _, tools = _tools()
+        tools["apollo_accept_friend"] = lambda args: _tool_result(None, error=True)
+        api = McpApolloApi("https://apollo.example/mcp", "", session=FakeMcpSession(tools))
+        with self.assertRaises(ApolloError):
+            await api.accept_friend("u1")
+
+    def test_parse_sse_picks_matching_id(self):
+        body = 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\ndata: {"jsonrpc":"2.0","id":4,"result":{}}\n\n'
+        self.assertEqual(_parse_mcp_response("text/event-stream", body, 4)["id"], 4)
+
+
+class McpWatcherTests(WatcherTestCase):
+    async def test_mcp_mode_accepts_friends_and_replies(self):
+        calls, tools = _tools(
+            rooms=[_dm(messages=[_msg(5)])],
+            notifications=[{"kind": "request", "actor": "u1", "name": "one"}],
+        )
+        api = McpApolloApi("https://apollo.example/mcp", "k", session=FakeMcpSession(tools))
+        w = self.watcher(api)
+        self.assertEqual(await w.poll_once(), "handled")
+        self.assertIn(("apollo_accept_friend", {"userId": "u1"}), calls)
+        self.assertEqual(len(self.turns), 1)
+        self.assertIn(("apollo_mark_chat_read", {"roomId": "room-1", "through": 5}), calls)
+        # Nothing changed: the hashed poll result is a no-op.
+        self.assertEqual(await w.poll_once(), "unchanged")
+        self.assertEqual(len(self.turns), 1)
+
+    async def test_volatile_fields_do_not_count_as_change(self):
+        room = _dm(messages=[_msg(5)], unread=False)
+        room["members"][0]["lastSeen"] = 1
+        api = FakeApi([(200, None, _state([room]))])
+        w = self.watcher(api)
+        self.assertEqual(await w.poll_once(), "handled")
+        room2 = _dm(messages=[_msg(5)], unread=False)
+        room2["members"][0]["lastSeen"] = 2
+        api.responses.append((200, None, _state([room2])))
+        self.assertEqual(await w.poll_once(), "unchanged")
+
+
+class CogMcpModeTests(unittest.TestCase):
+    def test_no_token_without_apollo_server_stays_off(self):
+        old_store = cog.store
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cog.store = Store(Path(tmp) / "a.sqlite")
+                with patch.dict(os.environ, {"APOLLO_WATCHER_ENABLED": "true", "APOLLO_SESSION_TOKEN": ""}):
+                    self.assertIsNone(cog._start_apollo_watcher())
+        finally:
+            cog.store = old_store
 
 
 if __name__ == "__main__":

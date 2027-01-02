@@ -14,7 +14,14 @@ import discord
 from discord.ext import tasks
 
 from .agent_skills import load_skills, skill_dirs, skills_prompt
-from .apollo_watcher import ApolloApi, ApolloUnavailable, ApolloWatcher, ApolloWatcherConfig
+from .apollo_watcher import (
+    ApolloApi,
+    ApolloUnavailable,
+    ApolloWatcher,
+    ApolloWatcherConfig,
+    McpApolloApi,
+    pick_mcp_server,
+)
 from .images import prepare_image
 from .jev import (
     DEFAULT_BASE_URL as JEV_DEFAULT_BASE_URL,
@@ -1592,10 +1599,21 @@ APOLLO_TURN_SLOT = "apollo"
 def _start_apollo_watcher() -> ApolloWatcher | None:
     config = ApolloWatcherConfig.from_env()
     if not config.enabled:
-        if _flag_set("APOLLO_WATCHER_ENABLED"):
-            print("apollo watcher: APOLLO_WATCHER_ENABLED is set but APOLLO_SESSION_TOKEN is missing, watcher off")
         return None
-    api = ApolloApi(config)
+    if config.mode == "token":
+        api = ApolloApi(config)
+        via = "the Apollo API"
+    else:
+        server = pick_mcp_server(store.mcp_servers(), config.mcp_name)
+        if server is None:
+            which = f"named `{config.mcp_name}`" if config.mcp_name else "with 'apollo' in its name"
+            print(
+                f"apollo watcher: APOLLO_WATCHER_ENABLED is set but there is no APOLLO_SESSION_TOKEN and no connected "
+                f"MCP server {which}, watcher off (connect the Apollo MCP with /agentadmin mcp, then restart)"
+            )
+            return None
+        api = McpApolloApi(server.url, server.auth_key)
+        via = f"the {server.name} MCP server"
 
     async def reply_turn(prompt: str) -> str:
         runtime_config = _config()
@@ -1640,7 +1658,7 @@ def _start_apollo_watcher() -> ApolloWatcher | None:
 
     _apollo_poll.start()
     print(
-        f"apollo watcher: on, polling every {config.poll_seconds:g}s "
+        f"apollo watcher: on, polling every {config.poll_seconds:g}s through {via} "
         f"(accept friends: {'on' if config.accept_friends else 'off'}, "
         f"auto reply: {'on' if config.auto_reply else 'off'})"
     )

@@ -48,6 +48,9 @@ def _number(raw: str | None, default: float, minimum: float) -> float:
 @dataclass(frozen=True)
 class ApolloWatcherConfig:
     enabled: bool = False
+    # "token" talks to the Apollo API directly; "mcp" goes through the connected Apollo MCP server.
+    mode: str = "off"
+    mcp_name: str = ""
     token: str = field(default="", repr=False)
     base_url: str = DEFAULT_BASE_URL
     user_id: str = DEFAULT_USER_ID
@@ -63,8 +66,11 @@ class ApolloWatcherConfig:
         env = os.environ if env is None else env
         token = (env.get("APOLLO_SESSION_TOKEN") or "").strip()
         channel = (env.get("APOLLO_LOG_CHANNEL_ID") or "").strip()
+        wanted = _flag(env.get("APOLLO_WATCHER_ENABLED"), False)
         return cls(
-            enabled=_flag(env.get("APOLLO_WATCHER_ENABLED"), False) and bool(token),
+            # Without a token the watcher can still run through the Apollo MCP server; the caller checks one is connected.
+            enabled=wanted,
+            mode=("token" if token else "mcp") if wanted else "off",
             token=token,
             base_url=(env.get("APOLLO_API_BASE") or DEFAULT_BASE_URL).strip().rstrip("/"),
             user_id=(env.get("APOLLO_USER_ID") or DEFAULT_USER_ID).strip(),
@@ -76,6 +82,7 @@ class ApolloWatcherConfig:
                 _number(env.get("APOLLO_REPLY_LIMIT_PER_HOUR"), DEFAULT_REPLY_LIMIT_PER_HOUR, 0)
             ),
             log_channel_id=int(channel) if channel.isdigit() else 0,
+            mcp_name=(env.get("APOLLO_MCP_NAME") or "").strip().lower(),
         )
 
 
@@ -249,7 +256,7 @@ class ApolloWatcher:
         self._last_error = ""
         if status == 304:
             return "unchanged"
-        digest = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(_stable(state), sort_keys=True).encode()).hexdigest()
         if etag is None and digest == self._body_hash and not self._retry:
             return "unchanged"
         self._etag = etag
@@ -368,3 +375,206 @@ class ApolloWatcher:
         if members and members[0].get("username"):
             return f"DM with @{members[0]['username']}"
         return f"room {room.get('id')}"
+
+# These change on their own between polls (people coming online, typing), so they don't count as a change.
+_VOLATILE_KEYS = {"lastSeen", "typing", "pulse"}
+
+
+def _stable(value):
+    if isinstance(value, dict):
+        return {k: _stable(v) for k, v in value.items() if k not in _VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_stable(v) for v in value]
+    return value
+
+
+def pick_mcp_server(servers, name: str = ""):
+    """The connected MCP server to use for Apollo: the one named by APOLLO_MCP_NAME, else the first whose name contains 'apollo'."""
+    servers = list(servers)
+    if name:
+        return next((s for s in servers if s.name == name), None)
+    return next((s for s in servers if "apollo" in s.name), None)
+
+
+def _tool_payload(result: dict):
+    """Decode a tools/call result. Apollo tools return their JSON as one text block."""
+    if result.get("isError"):
+        texts = [c.get("text", "") for c in result.get("content") or [] if isinstance(c, dict)]
+        raise ApolloError("Apollo MCP tool failed: " + (" ".join(texts)[:200] or "unknown error"))
+    if isinstance(result.get("structuredContent"), (dict, list)):
+        return result["structuredContent"]
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            try:
+                return json.loads(block.get("text") or "")
+            except ValueError:
+                raise ApolloError("Apollo MCP tool returned non-JSON text") from None
+    raise ApolloError("Apollo MCP tool returned no content")
+
+
+def _parse_mcp_response(content_type: str, body: str, request_id: int) -> dict:
+    """A streamable HTTP response is either one JSON object or an SSE stream carrying JSON-RPC messages."""
+    messages = []
+    if "text/event-stream" in (content_type or ""):
+        data_lines: list[str] = []
+        for line in body.splitlines() + [""]:
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            elif not line.strip() and data_lines:
+                try:
+                    messages.append(json.loads("\n".join(data_lines)))
+                except ValueError:
+                    pass
+                data_lines = []
+    elif body.strip():
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            raise ApolloError("Apollo MCP returned invalid JSON") from None
+        messages = parsed if isinstance(parsed, list) else [parsed]
+    for message in messages:
+        if isinstance(message, dict) and message.get("id") == request_id:
+            return message
+    raise ApolloError("Apollo MCP response had no matching reply")
+
+
+class McpApolloApi:
+    """Talks to the Apollo MCP server admins connected, over streamable HTTP, with no model involved.
+
+    Polling uses apollo_list_chats (rooms with unread state and messages). The MCP has no tool that lists
+    incoming friend requests, so those come from apollo_list_notifications items with kind "request".
+    Stale request notifications are harmless: accepting when no request is pending fails with 403.
+    """
+
+    PROTOCOL_VERSION = "2025-03-26"
+
+    def __init__(self, url: str, auth_key: str = "", session: aiohttp.ClientSession | None = None) -> None:
+        self.url = url
+        self._auth_key = auth_key
+        self._session = session
+        self._owns_session = session is None
+        self._session_id: str | None = None
+        self._initialized = False
+        self._next_id = 0
+        self._lock = asyncio.Lock()
+
+    async def _client(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+            )
+            self._owns_session = True
+        return self._session
+
+    async def close(self) -> None:
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": USER_AGENT,
+        }
+        if self._auth_key:
+            headers["Authorization"] = f"Bearer {self._auth_key}"
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self._initialized:
+            headers["MCP-Protocol-Version"] = self.PROTOCOL_VERSION
+        return headers
+
+    async def _post(self, payload: dict) -> tuple[int, dict | None]:
+        client = await self._client()
+        try:
+            async with client.post(self.url, headers=self._headers(), json=payload) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self._session_id = sid
+                body = await resp.text()
+                if resp.status == 404 and self._session_id:
+                    return 404, None
+                if resp.status >= 400:
+                    raise ApolloError(f"Apollo MCP returned HTTP {resp.status}")
+                if "id" not in payload:
+                    return resp.status, None
+                return resp.status, _parse_mcp_response(resp.headers.get("Content-Type", ""), body, payload["id"])
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise ApolloError(f"Apollo MCP request failed: {type(exc).__name__}") from None
+
+    async def _initialize(self) -> None:
+        self._session_id = None
+        self._initialized = False
+        self._next_id += 1
+        _, reply = await self._post({
+            "jsonrpc": "2.0",
+            "id": self._next_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": self.PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "atelier-nib-apollo-watcher", "version": "1"},
+            },
+        })
+        if reply and "error" in reply:
+            raise ApolloError("Apollo MCP initialize failed")
+        self._initialized = True
+        await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    async def call_tool(self, name: str, arguments: dict | None = None):
+        async with self._lock:
+            for attempt in range(2):
+                if not self._initialized:
+                    await self._initialize()
+                self._next_id += 1
+                status, reply = await self._post({
+                    "jsonrpc": "2.0",
+                    "id": self._next_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}},
+                })
+                if status == 404 and attempt == 0:
+                    # The server forgot our session (restart); start a new one.
+                    self._initialized = False
+                    continue
+                if reply is None:
+                    raise ApolloError("Apollo MCP session expired")
+                if "error" in reply:
+                    message = reply["error"].get("message", "") if isinstance(reply["error"], dict) else ""
+                    raise ApolloError(f"Apollo MCP {name} error: {str(message)[:200]}")
+                result = reply.get("result")
+                if not isinstance(result, dict):
+                    raise ApolloError(f"Apollo MCP {name} returned no result")
+                return _tool_payload(result)
+        raise ApolloError("Apollo MCP session expired")
+
+    async def get_state(self, etag: str | None) -> tuple[int, str | None, dict | None]:
+        chats = await self.call_tool("apollo_list_chats", {})
+        rooms = chats.get("rooms", []) if isinstance(chats, dict) else chats if isinstance(chats, list) else []
+        incoming: list[dict] = []
+        try:
+            notes = await self.call_tool("apollo_list_notifications", {"newFirst": True})
+        except ApolloError as exc:
+            print(f"apollo watcher: couldn't list notifications for friend requests: {exc}")
+            notes = {}
+        items = notes.get("items", []) if isinstance(notes, dict) else []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict) or item.get("kind") != "request":
+                continue
+            actor = item.get("actor")
+            user_id = actor.get("id") if isinstance(actor, dict) else actor
+            if user_id and str(user_id) not in seen:
+                seen.add(str(user_id))
+                incoming.append({"id": str(user_id), "username": item.get("name") or ""})
+        return 200, None, {"rooms": rooms, "incoming": incoming}
+
+    async def accept_friend(self, user_id: str) -> None:
+        await self.call_tool("apollo_accept_friend", {"userId": user_id})
+
+    async def mark_read(self, room_id: str, through: int, reminder: str | None = None) -> None:
+        args: dict = {"roomId": room_id, "through": through}
+        if reminder:
+            args["reminder"] = reminder
+        await self.call_tool("apollo_mark_chat_read", args)
+

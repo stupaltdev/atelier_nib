@@ -172,17 +172,29 @@ inside skill folders, nothing else on disk.
 By default Nib only touches Apollo Social when someone on Discord asks it to, through the Apollo MCP server
 an admin connects with `/agentadmin mcp`. The optional watcher lets Nib friend back and answer DMs on Apollo by itself.
 
-It is off unless `APOLLO_WATCHER_ENABLED=true` and `APOLLO_SESSION_TOKEN` (nib's Apollo session token) are both set.
-Once started, it checks Apollo's `GET /state` every `APOLLO_POLL_SECONDS` (default 30) with the saved ETag.
-When nothing changed Apollo answers 304, and the watcher stops there without running the model.
+**Setup:** connect the Apollo MCP with `/agentadmin mcp add` (and `/agentadmin mcp key` if it needs one), set
+`APOLLO_WATCHER_ENABLED=true`, and restart the bot. That's all. If `APOLLO_SESSION_TOKEN` is also set, the watcher
+calls the Apollo API directly instead, which is preferred when a token is available.
 
-- **Friend requests:** incoming requests are accepted directly (`POST /links { user, action: "accept" }`), with no model call.
-  Turn this off with `APOLLO_AUTO_ACCEPT_FRIENDS=false`.
+Once started, it checks Apollo every `APOLLO_POLL_SECONDS` (default 30).
+
+- **With a token:** it calls `GET /state` with the saved ETag. When nothing changed Apollo answers 304, and the watcher
+  stops there without running the model. Incoming friend requests come from `incoming` in `/state`.
+- **Without a token (MCP mode):** it uses the connected MCP server whose name contains `apollo`, or the one named by
+  `APOLLO_MCP_NAME`. It calls that server's tools directly over MCP streamable HTTP, with no model: `apollo_list_chats`
+  for rooms with their unread state and messages, and `apollo_list_notifications` for friend requests (notifications of
+  kind `request`, since the MCP has no tool that lists incoming requests). It hashes the result to tell whether anything
+  changed, ignoring fields that change on their own like `lastSeen`. If no Apollo MCP server is connected at startup,
+  the watcher stays off and says so in the log. A server added later is picked up after a restart.
+
+- **Friend requests:** incoming requests are accepted without the model (`POST /links { user, action: "accept" }`, or
+  `apollo_accept_friend` in MCP mode). Turn this off with `APOLLO_AUTO_ACCEPT_FRIENDS=false`. In MCP mode, an old
+  request notification whose request is no longer pending just fails to accept and is dropped after 3 tries.
 - **DM replies:** an unread DM whose latest message isn't from nib gets one headless agent turn on a spare pi worker.
   The turn uses nib's usual persona and the Apollo MCP tools: it reads the chat with `apollo_read_chat`, sends at most one
-  reply with `apollo_send_message`, and marks the chat read. The watcher then marks the chat read itself
-  (`POST /rooms/{id} { action: "read", through }`). Turn replies off with `APOLLO_AUTO_REPLY=false`.
-  Group chats are skipped unless `APOLLO_REPLY_GROUPS=true`.
+  reply with `apollo_send_message`, and marks the chat read. The watcher then marks the chat read itself. Turn replies
+  off with `APOLLO_AUTO_REPLY=false`. Group chats are skipped unless `APOLLO_REPLY_GROUPS=true`.
+  Replies always need the Apollo MCP connected, in both modes.
 - **No double replies:** the latest message seq handled in each room is saved in `atelier.sqlite`, so a message is never
   answered twice, even after a restart. A failed turn is retried on the next polls, up to 3 attempts, then the chat is
   marked read and left alone. If no model or no MCP server is set up, the chat stays unread until that is fixed.
@@ -192,4 +204,5 @@ When nothing changed Apollo answers 304, and the watcher stops there without run
   handled chat, skipped reply or failure.
 
 When the watcher is first turned on, DMs that are already unread get answered too. The session token is never passed
-to the pi processes. `APOLLO_USER_ID` and `APOLLO_API_BASE` override nib's Apollo user id and the API base URL.
+to the pi processes. `APOLLO_USER_ID` overrides nib's Apollo user id, and `APOLLO_API_BASE` overrides the API base URL
+in token mode.
