@@ -163,6 +163,17 @@ CREATE TABLE IF NOT EXISTS jev_log (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jev_log_created ON jev_log(created_at);
+CREATE TABLE IF NOT EXISTS apollo_handled (
+  room_id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS apollo_replies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  peer TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS apollo_replies_peer ON apollo_replies(peer, created_at);
 """
 
 # External-content FTS5 tables need these to stay in sync with their source table.
@@ -981,3 +992,30 @@ class Store:
             "reactions": reactions,
             "dreams": dreams,
         }
+
+    def apollo_handled_seq(self, room_id: str) -> int:
+        """Latest Apollo message seq the watcher has already dealt with in this room (0 if none)."""
+        with self._lock:
+            row = self._db.execute("SELECT seq FROM apollo_handled WHERE room_id=?", (room_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def apollo_set_handled(self, room_id: str, seq: int) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO apollo_handled(room_id, seq, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(room_id) DO UPDATE SET seq=max(seq, excluded.seq), updated_at=excluded.updated_at",
+                (room_id, int(seq), int(time.time())),
+            )
+
+    def apollo_reply_count(self, peer: str, since_ts: int) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT count(*) FROM apollo_replies WHERE peer=? AND created_at>=?", (peer, int(since_ts))
+            ).fetchone()
+        return int(row[0])
+
+    def apollo_record_reply(self, peer: str, ts: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO apollo_replies(peer, created_at) VALUES (?, ?)", (peer, int(ts)))
+            self._db.execute("DELETE FROM apollo_replies WHERE created_at<?", (int(ts) - 2 * 24 * 3600,))
+
